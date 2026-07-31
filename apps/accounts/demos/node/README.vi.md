@@ -8,7 +8,6 @@ API này truy xuất mật khẩu tài khoản trên tài sản PAM, hỗ trợ 
 
 - `Node.js 16+`
 - `axios ^1.7.9`
-- `moment ^2.30.1`
 
 ## 3. Cách sử dụng
 
