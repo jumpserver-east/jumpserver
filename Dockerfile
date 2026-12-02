@@ -16,6 +16,7 @@ RUN set -ex \
     && . /opt/py3/bin/activate \
     && uv pip install -r pyproject.toml \
     && bash requirements/patch_flower_dayjs.sh \
+    && bash requirements/patch_flower_vendor.sh \
     && rm -rf /root/.cache/ \
     && cd apps \
     && python manage.py compilemessages
