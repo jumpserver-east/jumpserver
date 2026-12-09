@@ -18,6 +18,7 @@ from common.signals import django_ready
 from common.utils import get_logger, ssh_key_gen
 from common.utils.connection import RedisPubSub
 from .models import Setting
+from .weak_passwords import ensure_unique_passwords
 
 logger = get_logger(__file__)
 
@@ -35,6 +36,14 @@ setting_pub_sub = SettingSubPub()
 def refresh_settings_on_changed(sender, instance=None, **kwargs):
     if not instance:
         return
+    from authentication.services.client_login_session import CLIENT_LOGIN_POLICY_CACHE_KEY, POLICY_FIELDS
+    if instance.name in POLICY_FIELDS:
+        from django.core.cache import cache
+        cache.delete(CLIENT_LOGIN_POLICY_CACHE_KEY)
+    from authentication.services.idle_lock import TIME_SETTINGS, IDLE_LOCK_LIMITS_CACHE_KEY
+    if instance.name in TIME_SETTINGS.values():
+        from django.core.cache import cache
+        cache.delete(IDLE_LOCK_LIMITS_CACHE_KEY)
     setting_pub_sub.publish(instance.name)
 
 
@@ -113,6 +122,7 @@ def init_sqlite_db(sender, app_config, **kwargs):
             )
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         shutil.copy(src, db_path)
+    ensure_unique_passwords(db_path)
     logger.info(f'init sqlite db {db_path}')
     return db_path
 
@@ -128,4 +138,14 @@ def register_sqlite_connection(sender, **kwargs):
         'CONN_MAX_AGE': 0,
         'OPTIONS': {},
         'AUTOCOMMIT': True,
+        # Django only fills the TEST defaults for aliases present when the
+        # connection handler is configured. This alias is registered later,
+        # so the test runner would otherwise fail with KeyError: 'TEST'.
+        'TEST': {
+            'CHARSET': None,
+            'COLLATION': None,
+            'MIGRATE': True,
+            'MIRROR': None,
+            'NAME': None,
+        },
     }

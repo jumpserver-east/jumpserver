@@ -1,5 +1,7 @@
 from uuid import UUID
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -7,8 +9,8 @@ from rest_framework import serializers
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 
 from accounts.const import AliasAccount, SecretType
-from accounts.utils import validate_account_username, validate_ssh_key
-from common.utils import is_uuid
+from accounts.utils import validate_account_username
+from common.utils import is_uuid, is_openssh_format_key
 from assets.const import AllTypes, Connectivity, Protocol
 from assets.models import Asset
 from orgs.utils import tmp_to_org
@@ -29,6 +31,7 @@ PERSONAL_CREDENTIAL_SECRET_CHOICES = tuple(
 )
 PERSONAL_CREDENTIAL_UNSUPPORTED_PROTOCOLS = frozenset({
     Protocol.chatgpt,
+    Protocol.ldap,
 })
 PERSONAL_CREDENTIAL_PROTOCOL_CHOICES = tuple(
     choice for choice in Protocol.choices
@@ -226,10 +229,7 @@ def get_personal_credential_permission_context(
             # Management requests have no selected account. Prefer manual
             # permission, then same-name permission (including mapped accounts).
             with tmp_to_org(asset.org_id):
-                protocols = utility.get_permed_protocols_for_user(only_name=True)
-                accounts = utility.get_permed_accounts_for_user() if (
-                    'all' in protocols or protocol in protocols
-                ) else []
+                accounts = utility.get_permed_accounts_for_user(protocol=protocol)
             candidates = [
                 account for alias in virtual_aliases for account in accounts
                 if account.alias == alias
@@ -259,7 +259,7 @@ def get_personal_credential_permission_context(
         # Personal credentials supply the secret even when AD/LDAP login
         # password reuse is enabled for the same-name virtual account.
         account.secret = ''
-        account.__dict__.pop('has_secret', None)
+        vars(account).pop('has_secret', None)
     if account.alias not in virtual_aliases and (
         account.has_secret or not account.username
         or account.secret_type == SecretType.SSH_CERTIFICATE
@@ -384,9 +384,38 @@ def validate_personal_credential_secret_type(
         })
 
 
+def validate_personal_credential_ssh_key(secret):
+    """Validate SSH key structure without decrypting or rewriting the secret."""
+    try:
+        data = secret.encode('utf-8')
+        if is_openssh_format_key(data):
+            key = serialization.load_ssh_private_key(data, password=None)
+        else:
+            key = serialization.load_pem_private_key(data, password=None)
+        key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+        )
+    except TypeError as error:
+        # Only accept a missing passphrase for encrypted formats Koko can load.
+        if str(error) in (
+            'Key is password-protected, but password was not provided.',
+            'Password was not given but private key is encrypted',
+        ) and data.startswith((
+            b'-----BEGIN OPENSSH PRIVATE KEY-----',
+            b'-----BEGIN RSA PRIVATE KEY-----',
+            b'-----BEGIN EC PRIVATE KEY-----',
+            b'-----BEGIN DSA PRIVATE KEY-----',
+        )):
+            return secret
+        raise serializers.ValidationError(_('private key invalid or passphrase error')) from error
+    except (ValueError, UnsupportedAlgorithm) as error:
+        raise serializers.ValidationError(_('private key invalid or passphrase error')) from error
+    return secret
+
+
 def get_personal_credential_for_use(
         user, asset, protocol, credential_id, version=None, include_secret=False,
-        permission_context=None,
+        permission_context=None, authentication_version=None,
 ):
     if permission_context is None:
         permission_context = get_personal_credential_permission_context(
@@ -403,6 +432,8 @@ def get_personal_credential_for_use(
         )
         if version is not None:
             queryset = queryset.filter(version=version)
+        if authentication_version is not None:
+            queryset = queryset.filter(authentication_version=authentication_version)
         if not include_secret:
             queryset = queryset.defer('_secret')
         credential = queryset.first()
@@ -415,6 +446,27 @@ def get_personal_credential_for_use(
     validate_personal_credential_secret_type(
         platform_protocol, credential.secret_type
     )
+    return credential
+
+
+def update_personal_credential(credential, *, user, updates):
+    """Update a row locked by the caller, preserving sessions for metadata edits."""
+    changes = {
+        field: value for field, value in updates.items()
+        if value != getattr(credential, field)
+    }
+    if not changes:
+        return credential
+
+    changes['version'] = credential.version + 1
+    if {'username', 'secret', 'secret_type', 'is_active'}.intersection(changes):
+        changes['authentication_version'] = changes['version']
+        changes['connectivity'] = Connectivity.UNKNOWN
+        changes['date_verified'] = None
+    changes['updated_by'] = str(user)
+    for field, value in changes.items():
+        setattr(credential, field, value)
+    credential.save(update_fields=[*changes, 'date_updated'])
     return credential
 
 
@@ -438,7 +490,7 @@ def save_personal_credential(
         platform_protocol, secret_type, field_name='input_secret_type'
     )
     if secret_type == 'ssh_key':
-        secret = validate_ssh_key(secret)
+        secret = validate_personal_credential_ssh_key(secret)
     with tmp_to_org(asset.org_id):
         if credential_id:
             credential = PersonalAssetCredential.objects.select_for_update().filter(
@@ -462,16 +514,13 @@ def save_personal_credential(
                 if is_idempotent_retry:
                     return credential
                 raise PersonalCredentialVersionConflict()
-            credential.username = username
-            credential.secret = secret
-            credential.secret_type = secret_type
-            credential.is_active = True
-            credential.version += 1
-            credential.connectivity = Connectivity.UNKNOWN
-            credential.date_verified = None
-            credential.updated_by = str(user)
             try:
-                credential.save()
+                update_personal_credential(credential, user=user, updates={
+                    'username': username,
+                    'secret': secret,
+                    'secret_type': secret_type,
+                    'is_active': True,
+                })
             except IntegrityError as error:
                 raise serializers.ValidationError({
                     'input_username': _(

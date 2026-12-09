@@ -39,11 +39,14 @@ class Endpoint(JMSBaseModel):
             Protocol.mysql, Protocol.mariadb, Protocol.postgresql,
             Protocol.redis, Protocol.sqlserver, Protocol.oracle,
             Protocol.mongodb, Protocol.dameng,
+            Protocol.db2, Protocol.clickhouse,
         }
         if protocol in magnus_protocols:
             return self.magnus_port
         if protocol in [Protocol.sftp, Protocol.telnet]:
             protocol = Protocol.ssh
+        if protocol == Protocol.svnc:
+            protocol = Protocol.vnc
         port = getattr(self, f'{protocol}_port', 0)
         return port
 

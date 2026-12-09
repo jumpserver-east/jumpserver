@@ -1,16 +1,21 @@
+import json
 import os
-import shlex
 import shutil
 import uuid
+from pathlib import Path
 
 from django.conf import settings
 from django.utils._os import safe_join
 
 from common.utils import is_macos
-from common.utils.yml import sanitize_ansible_inventory_json, sanitize_ansible_playbook
+from common.utils.yml import (
+    dump_ansible_yaml, sanitize_ansible_inventory_json, sanitize_ansible_playbook, wrap_ansible_unsafe,
+)
 
 from ..utils import get_ansible_log_verbosity
+from ..database import DATABASE_JOB_MODULES
 from .callback import DefaultCallback
+from .cleaner import WorkPostRunCleaner, cleanup_post_run
 from .docker import (
     docker_extravars,
     prepare_isolated_ansible_runtime,
@@ -26,6 +31,16 @@ __all__ = [
     'escape_jinja2_syntax', 'neutralize_jinja2_syntax', 'quote_ansible_module_arg',
 ]
 
+# Block user-supplied Ansible plugins and configuration, not remote task files.
+UNSAFE_PLAYBOOK_PATTERNS = (
+    'ansible.cfg', '.ansible.cfg',
+    'action_plugins', 'library', 'module_utils', 'plugins', 'modules', 'ansible_collections',
+    'callback_plugins', 'filter_plugins', 'lookup_plugins', 'vars_plugins',
+    'test_plugins', 'connection_plugins', 'inventory_plugins', 'cache_plugins',
+    'strategy_plugins', 'become_plugins', 'terminal_plugins', 'cliconf_plugins',
+    'netconf_plugins', 'httpapi_plugins', 'shell_plugins', 'doc_fragments',
+)
+
 
 def quote_ansible_module_arg(value):
     """Keep user text inside one double-quoted Ansible module arg."""
@@ -36,7 +51,7 @@ def quote_ansible_module_arg(value):
 
 class AdHocRunner:
     cmd_modules_choices = ('shell', 'raw', 'command', 'script', 'win_shell')
-    need_local_connection_modules_choices = ("mysql", "postgresql", "sqlserver", "huawei")
+    need_local_connection_modules_choices = (*DATABASE_JOB_MODULES, 'huawei')
 
     def __init__(self, inventory, job_module, module, module_args='', pattern='*', project_dir='/tmp/', extra_vars=None,
                  dry_run=False, timeout=-1):
@@ -124,8 +139,35 @@ class PlaybookRunner:
         entry = os.path.basename(self.playbook)
         playbook_dir = os.path.dirname(self.playbook)
         project_playbook_dir = os.path.join(self.project_dir, "project")
+        # Platform automation already opts into Ansible's trusted execution mode.
+        trusted = bool(self.envs.get('ANSIBLE_SUPER_MODE'))
+        ignore = None if trusted else shutil.ignore_patterns(*UNSAFE_PLAYBOOK_PATTERNS)
         if os.path.realpath(playbook_dir) != os.path.realpath(project_playbook_dir):
-            shutil.copytree(playbook_dir, project_playbook_dir, dirs_exist_ok=True)
+            # Rebuild from scratch so stale files from a previous run cannot survive.
+            if os.path.exists(project_playbook_dir):
+                shutil.rmtree(project_playbook_dir)
+            shutil.copytree(
+                playbook_dir, project_playbook_dir,
+                ignore=ignore,
+                symlinks=not trusted,
+            )
+        if not trusted:
+            # Also sanitize playbooks already staged in the task's project directory.
+            for root, dirs, files in os.walk(project_playbook_dir):
+                ignored = ignore(root, dirs + files)
+                for name in list(dirs) + files:
+                    path = os.path.join(root, name)
+                    if os.path.islink(path):
+                        os.unlink(path)
+                    elif name in ignored:
+                        if name in dirs:
+                            shutil.rmtree(path)
+                        else:
+                            os.unlink(path)
+                    else:
+                        continue
+                    if name in dirs:
+                        dirs.remove(name)
         self.playbook = entry
 
     def prepare_safe_inputs(self):
@@ -200,54 +242,91 @@ class SuperPlaybookRunner(PlaybookRunner):
         return super().run(*args, **kwargs)
 
 
-class UploadFileRunner:
+class UploadFileRunner(WorkPostRunCleaner):
     UPLOAD_STAGING_DIR = 'upload'
 
-    def __init__(self, inventory, project_dir, job_id, dest_path, callback=None):
+    def __init__(self, inventory, project_dir, job_id, dest_path, callback=None, record_results=None):
         self.id = uuid.uuid4()
         self.inventory = inventory
         self.project_dir = project_dir
-        self.cb = DefaultCallback()
+        self.cb = callback or DefaultCallback()
+        self.record_results = record_results
+        self.succeeded = set()
+        if record_results:
+            # Capture only audit fields before the gateway rewrites the inventory.
+            with open(inventory) as stream:
+                hosts = json.load(stream)['all']['hosts']
+            self.targets = {
+                alias: (host['jms_asset']['name'], host['jms_asset']['address'], host['jms_account']['username'])
+                for alias, host in hosts.items()
+            }
         self.envs = {}
         upload_file_dir = safe_join(settings.SHARE_DIR, 'job_upload_file')
         self.share_src_dir = safe_join(upload_file_dir, str(job_id))
         self.dest_path = safe_join("/tmp", neutralize_jinja2_syntax(dest_path or ''))
 
+    @property
+    def clean_dir(self):
+        return self.project_dir
+
     def stage_upload_files(self):
         """Keep upload sources inside the task directory sent to the executor."""
         if not os.path.isdir(self.share_src_dir):
             raise FileNotFoundError(f'Upload source directory not found: {self.share_src_dir}')
-        staged_dir = os.path.join(self.project_dir, self.UPLOAD_STAGING_DIR)
+        staged_dir = Path(self.project_dir, 'project', self.UPLOAD_STAGING_DIR)
         if os.path.exists(staged_dir):
             shutil.rmtree(staged_dir)
         shutil.copytree(self.share_src_dir, staged_dir)
         return staged_dir
 
+    def event_handler(self, event):
+        if event.get('event') == 'runner_item_on_ok':
+            data = event['event_data']
+            result = data['res']
+            if not result.get('unreachable') and not result.get('failed') and not result.get('skipped'):
+                self.succeeded.add((data['host'], result['item']))
+        return self.cb.event_handler(event)
+
+    @cleanup_post_run
     def run(self, verbosity=0, **kwargs):
         if not os.path.exists(self.project_dir):
             os.makedirs(self.project_dir, mode=0o755, exist_ok=True)
 
         self.envs.update(prepare_isolated_ansible_runtime(self.project_dir))
         src_path = self.stage_upload_files()
+        filenames = sorted(file.name for file in src_path.iterdir() if file.is_file())
+        play = {
+            'hosts': 'all', 'gather_facts': False,
+            'tasks': [{
+                'name': 'Upload files',
+                'ansible.builtin.copy': {
+                    'src': '{{ playbook_dir }}/upload/{{ item }}',
+                    'dest': wrap_ansible_unsafe(self.dest_path + '/'), 'decrypt': False,
+                },
+                'loop': wrap_ansible_unsafe(filenames),
+            }],
+        }
+        with (src_path.parent / 'transfer.yml').open('w') as stream:
+            dump_ansible_yaml([play], stream)
 
         verbosity = get_ansible_log_verbosity(verbosity)
         run_kwargs = {
             'private_data_dir': self.project_dir,
-            'host_pattern': "*",
+            'playbook': 'transfer.yml',
             'inventory': stage_inventory_for_docker(self.project_dir, self.inventory),
-            'module': 'copy',
-            'module_args': 'src={} dest={}'.format(
-                shlex.quote(src_path + '/'), shlex.quote(self.dest_path + '/')
-            ),
+            'clean_workspace': False,
             'verbosity': verbosity,
-            'event_handler': self.cb.event_handler,
+            'event_handler': self.event_handler,
             'status_handler': self.cb.status_handler,
             'envvars': self.envs,
             **kwargs,
         }
-        interface.run(**run_kwargs)
         try:
-            shutil.rmtree(self.share_src_dir)
-        except OSError as e:
-            print(f"del upload tmp dir {self.share_src_dir} failed! {e}")
+            interface.run(**run_kwargs)
+        finally:
+            try:
+                if self.record_results:
+                    self.record_results(self.targets, src_path, filenames, self.dest_path, self.succeeded)
+            finally:
+                shutil.rmtree(self.share_src_dir, ignore_errors=True)
         return self.cb

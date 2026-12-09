@@ -9,6 +9,8 @@ from rest_framework.fields import empty
 
 from common.db.fields import TreeChoices, JSONManyToManyField as ModelJSONManyToManyField
 from common.utils import decrypt_session_password, is_uuid
+from common.utils.crypto.session import SessionDecryptError
+from common.utils.phone import normalize_phone_number
 
 __all__ = [
     "ReadableHiddenField",
@@ -43,6 +45,12 @@ class ReadableHiddenField(serializers.HiddenField):
 
 
 class EncryptedField(serializers.CharField):
+    default_error_messages = {
+        "decrypt_failed": _(
+            "This field could not be decrypted. Please reload the page and try again"
+        ),
+    }
+
     def __init__(self, write_only=None, **kwargs):
         if write_only is None:
             write_only = True
@@ -51,7 +59,10 @@ class EncryptedField(serializers.CharField):
 
     def to_internal_value(self, value):
         value = super().to_internal_value(value)
-        return decrypt_session_password(value)
+        try:
+            return decrypt_session_password(value, strict=True)
+        except SessionDecryptError:
+            self.fail("decrypt_failed")
 
 
 class LabeledChoiceField(serializers.ChoiceField):
@@ -416,25 +427,25 @@ class PhoneField(serializers.CharField):
                 data = '+{}{}'.format(code, phone)
             else:
                 data = phone
-        if data:
-            try:
-                phone = phonenumbers.parse(data, 'CN')
-                data = '+{}{}'.format(phone.country_code, phone.national_number)
-            except phonenumbers.NumberParseException:
-                data = '+86{}'.format(data)
-
-        return super().to_internal_value(data)
+        return normalize_phone_number(super().to_internal_value(data))
 
     def to_representation(self, value):
         try:
             phone = phonenumbers.parse(value, 'CN')
-            value = {'code': '+%s' % phone.country_code, 'phone': str(phone.national_number)}
+            value = {
+                'code': '+%s' % phone.country_code,
+                'phone': phonenumbers.national_significant_number(phone),
+            }
         except phonenumbers.NumberParseException:
             value = {'code': '+86', 'phone': value}
         return value
 
 
 class JSONManyToManyField(serializers.JSONField):
+    def __init__(self, *args, allow_empty_ids=False, **kwargs):
+        self.allow_empty_ids = allow_empty_ids
+        super().__init__(*args, **kwargs)
+
     def to_representation(self, manager):
         if manager is None:
             return manager
@@ -457,7 +468,7 @@ class JSONManyToManyField(serializers.JSONField):
             data = {}
         try:
             data = super().to_internal_value(data)
-            ModelJSONManyToManyField.check_value(data)
+            ModelJSONManyToManyField.check_value(data, self.allow_empty_ids)
         except ValueError as e:
             raise serializers.ValidationError(e)
         return super().to_internal_value(data)

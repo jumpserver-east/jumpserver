@@ -24,6 +24,12 @@ JumpServer is an open-source Privileged Access Management (PAM) platform with AI
 
 <img alt="JumpServer architecture diagram" src="assets/jumpserver-architecture.gif" />
 
+## Version Maintenance
+
+5.x is actively maintained, 4.10.x is an LTS release, and 3.10.x receives critical fixes only. V3 Community Edition (CE) reaches end of life on **December 31, 2026**, and Enterprise Edition (EE) on **December 31, 2028**.
+
+See [SECURITY.md](../SECURITY.md) for version maintenance status and how to report security vulnerabilities.
+
 ## Quickstart
 
 Prepare a clean 64-bit Linux server with at least 4 CPU cores and 8 GB of RAM.
@@ -211,7 +217,7 @@ Licensed under The GNU General Public License version 3 (GPLv3) (the "License");
 
 https://www.gnu.org/licenses/gpl-3.0.html
 
-Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an " AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
 
 <!-- JumpServer official link -->
 [docs-link]: https://jumpserver.com/docs

@@ -1,12 +1,12 @@
 import time
 
-import requests
-import requests.exceptions
 from django.conf import settings
 from django.contrib import auth
 from django.core.exceptions import MiddlewareNotUsed
 
+from authentication.utils import is_logout_request
 from common.utils import get_logger
+from .http import oidc_json
 from .utils import validate_and_return_id_token
 
 logger = get_logger(__file__)
@@ -24,7 +24,7 @@ class OIDCRefreshIDTokenMiddleware:
     def __call__(self, request):
         # Refreshes tokens only in the applicable cases.
         if request.method == 'GET' and not self.is_ajax(request) and \
-                request.user.is_authenticated and settings.AUTH_OPENID:
+                request.user.is_authenticated and settings.AUTH_OPENID and not is_logout_request(request):
             self.refresh_token(request)
         response = self.get_response(request)
         return response
@@ -72,18 +72,12 @@ class OIDCRefreshIDTokenMiddleware:
 
         # Calls the token endpoint.
         logger.debug(log_prompt.format('Calls the token endpoint'))
-        token_response = requests.post(
-            settings.AUTH_OPENID_PROVIDER_TOKEN_ENDPOINT, data=token_payload,
-            verify=not settings.AUTH_OPENID_IGNORE_SSL_VERIFICATION,
+        token_response_data = oidc_json(
+            'POST', settings.AUTH_OPENID_PROVIDER_TOKEN_ENDPOINT, data=token_payload,
         )
-        try:
-            token_response.raise_for_status()
-        except requests.exceptions.HTTPError as e:
-            logger.debug(log_prompt.format('Request exception http error: {}'.format(str(e))))
-            logger.debug(log_prompt.format('Logout'))
+        if not token_response_data:
             auth.logout(request)
             return
-        token_response_data = token_response.json()
 
         # Validates the token.
         logger.debug(log_prompt.format('Validate ID Token'))

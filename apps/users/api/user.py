@@ -3,6 +3,7 @@ from collections import defaultdict
 
 from django.core.cache import cache
 from django.utils.translation import gettext, gettext as _
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import generics
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
@@ -10,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework_bulk.generics import BulkModelViewSet
 
 from authentication.permissions import UserConfirmation, ConfirmType
+from authentication.schema import CONFIRMATION_REQUIRED_RESPONSE
 from common.api import CommonApiMixin, SuggestionMixin
 from common.permissions import IsValidUser
 from common.drf.filters import AttrRulesFilterBackend
@@ -24,7 +26,7 @@ from ..exceptions import UnableToDeleteAllUsers
 from ..filters import UserFilter
 from ..models import User
 from ..notifications import ResetMFAMsg
-from ..permissions import UserObjectPermission
+from ..permissions import CanManageUser, UserObjectPermission
 from ..serializers import (
     UserSerializer, MiniUserSerializer, InviteSerializer, UserRetrieveSerializer
 )
@@ -69,7 +71,7 @@ class UserViewSet(CommonApiMixin, UserQuerysetMixin, SuggestionMixin, BulkModelV
             raise PermissionDenied(_("Cannot delete the admin user. Please disable it instead."))
         super().perform_destroy(instance)
 
-    @action(methods=['get'], detail=False, url_path='suggestions')
+    @action(methods=['get'], detail=False, url_path='suggestions', extra_filter_backends=[])
     def match(self, request, *args, **kwargs):
         with tmp_to_root_org():
             return super().match(request, *args, **kwargs)
@@ -179,7 +181,7 @@ class UserViewSet(CommonApiMixin, UserQuerysetMixin, SuggestionMixin, BulkModelV
     def perform_bulk_destroy(self, objects):
         for obj in objects:
             self.check_object_permissions(self.request, obj)
-            self.perform_destroy(obj)
+        super().perform_bulk_destroy(objects)
 
     @action(methods=['post'], detail=False)
     def invite(self, request):
@@ -243,6 +245,7 @@ class UserChangePasswordApi(UserQuerysetMixin, generics.UpdateAPIView):
     # the response before it reaches the model.
     chat_ai_safe_sensitive_actions = ('PUT', 'PATCH')
     serializer_class = serializers.ChangeUserPasswordSerializer
+    permission_classes = [RBACPermission, CanManageUser]
 
     def perform_update(self, serializer):
         user = self.get_object()
@@ -263,17 +266,43 @@ class UserUnblockPKApi(UserQuerysetMixin, generics.UpdateAPIView):
 class UserResetMFAApi(UserQuerysetMixin, generics.GenericAPIView):
     serializer_class = serializers.ResetOTPSerializer
     http_method_names = ['post', 'options']
-    permission_classes = [IsValidUser, RBACPermission, UserConfirmation.require(ConfirmType.MFA)]
+    permission_classes = [
+        IsValidUser, RBACPermission, UserConfirmation.require(ConfirmType.MFA), CanManageUser,
+    ]
     rbac_perms = {'POST': 'users.change_user'}
 
+    @extend_schema(
+        request=None,
+        description=(
+            'Reset another user\'s active MFA methods that support reset. Requires users.change_user. '
+            'When identity confirmation is enabled, the current operator must complete MFA confirmation; '
+            'password confirmation alone is insufficient. Confirm the operator, not the target user.\n\n'
+            '1. GET /api/v1/authentication/confirm/?confirm_type=mfa to discover an available method.\n'
+            '2. POST /api/v1/authentication/confirm/ with confirm_type=mfa, mfa_type (for example otp), '
+            'and secret_key containing the operator\'s valid code for code-based methods.\n'
+            '3. Preserve the session cookie returned by confirmation and send it with the same authentication '
+            'credentials on subsequent requests. GET /api/v1/authentication/confirm/check/?confirm_type=mfa '
+            'must return 200 "ok".\n'
+            '4. POST this endpoint in that session before confirmation expires. MFA confirmation is valid '
+            'for SECURITY_MFA_VERIFY_TTL seconds (default 3600), subject to session expiry.\n\n'
+            'No request body is needed; msg is a response-only field. X-JMS-CONFIRM is not a supported '
+            'confirmation mechanism. HTTP 412 includes the required confirmation type, failure reason, '
+            'confirmation lifetime and confirmation endpoint. An operator without an available MFA method '
+            'must configure and enable one first. Self-reset is rejected; resetting a superuser requires '
+            'the operator to be a superuser.'
+        ),
+        responses={
+            200: serializers.ResetOTPSerializer,
+            400: OpenApiResponse(response={'type': 'object'}, description='Self-reset is not supported.'),
+            403: OpenApiResponse(response={'type': 'object'}, description='Insufficient permissions.'),
+            412: CONFIRMATION_REQUIRED_RESPONSE,
+        },
+    )
     def post(self, request, *args, **kwargs):
         user = self.get_object() if kwargs.get('pk') else request.user
         if user == request.user:
             msg = _("Could not reset self otp, use profile reset instead")
             return Response({"error": msg}, status=400)
-
-        if user.is_superuser and not request.user.is_superuser:
-            raise PermissionDenied()
 
         backends = user.active_mfa_backends_mapper
         for backend in backends.values():

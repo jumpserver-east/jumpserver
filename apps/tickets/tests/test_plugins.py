@@ -6,9 +6,10 @@ from uuid import uuid4
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.signals import request_finished
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from django.utils.translation import override
 from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.permissions import BasePermission
@@ -39,7 +40,7 @@ from tickets.serializers.plugin import PluginTicketApplySerializer
 from tickets.serializers.workflow import WorkflowEventSerializer
 from tickets.serializers.ticket.apply_asset import ApplyAssetSerializer
 from tickets.serializers.ticket.ticket import TicketSerializer
-from tickets.tests.test_workflow import WorkflowTests, approval_definition
+from tickets.tests.test_workflow import WorkflowFixture, WorkflowTests, approval_definition
 from tickets.workflow.business import submit_ticket
 from tickets.workflow.engine import WorkflowEngine
 from tickets.workflow.publication import publish_workflow
@@ -142,18 +143,14 @@ class PluginRegistryTests(SimpleTestCase):
                       {'source': 'admin', 'target': 'end'}],
         }
         version = SimpleNamespace(published_at=timezone.now(), as_definition=lambda: definition)
-        for approver_type in ('org_admin', 'applicant_manager'):
-            with self.subTest(approver_type=approver_type):
-                definition['nodes'][2]['config']['approvers']['type'] = approver_type
-                definition['edges'][2]['target'] = 'end'
-                self.assertFalse(supports_delegated_request(version))
-                definition['edges'][2]['target'] = 'admin'
-                self.assertTrue(supports_delegated_request(version))
+        self.assertFalse(supports_delegated_request(version))
+        definition['edges'][2]['target'] = 'admin'
+        self.assertTrue(supports_delegated_request(version))
+        definition['nodes'][2]['config']['approvers']['type'] = 'applicant_manager'
+        self.assertFalse(supports_delegated_request(version))
 
 
-class TicketPluginTests(TestCase):
-    setUpTestData = WorkflowTests.__dict__['setUpTestData']
-
+class TicketPluginFixture(WorkflowFixture):
     def setUp(self):
         scope = tmp_to_org(self.org)
         scope.__enter__()
@@ -165,6 +162,10 @@ class TicketPluginTests(TestCase):
                                           owner=self.alice)
         self.node = Node.objects.create(key='900', value='Requested node')
         self.asset.nodes.add(self.node)
+
+
+class TicketPluginTests(TicketPluginFixture):
+    setUpTestData = WorkflowTests.__dict__['setUpTestData']
 
     def workflow(self, ticket_type='apply_asset', definition=None, **config):
         flow = Workflow.objects.create(name=str(uuid4()), type=ticket_type)
@@ -184,7 +185,7 @@ class TicketPluginTests(TestCase):
         return self.workflow(definition=definition)
 
     def grant_delegation(self):
-        permission = Permission.objects.get(codename='apply_asset_for_others', content_type__model='workflow')
+        permission = Permission.objects.get(codename='apply_assetforothers', content_type__model='workflow')
         role = Role.objects.create(name=str(uuid4()), scope='org')
         role.permissions.add(permission)
         RoleBinding.objects_raw.create(user=self.applicant, role=role, org=self.org, scope='org')
@@ -319,9 +320,11 @@ class TicketPluginTests(TestCase):
         self.assertFalse(serializer.is_valid())
 
     def test_system_types_and_forged_applicant_cannot_use_self_service(self):
+        data = self.payload()
         for ticket_type in ('login_confirm', 'login_asset_confirm', 'command_confirm', 'general'):
-            serializer = self.serializer(self.payload(ticket_type))
+            serializer = self.serializer({**data, 'type': ticket_type})
             self.assertFalse(serializer.is_valid())
+            self.assertIn('type', serializer.errors)
         self.create_account()
         data = self.payload(asset=str(self.asset.pk), accounts=['root'])
         serializer = self.serializer({**data, 'applicant': str(self.bob.pk)})
@@ -725,6 +728,29 @@ class TicketPluginTests(TestCase):
         allowed = self.serializer(data)
         self.assertTrue(allowed.is_valid(), allowed.errors)
 
+    def test_delegated_request_reports_excluded_approvers_without_creating_ticket(self):
+        self.grant_delegation()
+        for approvers in ([self.applicant], [self.bob], [self.applicant, self.bob]):
+            with self.subTest(approvers=approvers), override('zh'):
+                definition = approval_definition(approvers, levels=2, exclude_applicant=False)
+                definition['nodes'][2]['config']['approvers'] = {'type': 'org_admin'}
+                data = self.payload(
+                    'apply_asset', apply_users=[str(self.bob.pk)], apply_assets=[str(self.asset.pk)],
+                    apply_accounts=['root'], apply_actions=['connect'],
+                    apply_date_start=timezone.now().isoformat(),
+                    apply_date_expired=(timezone.now() + timedelta(hours=1)).isoformat(),
+                )
+                data['workflow_id'] = str(self.workflow(definition=definition).pk)
+                count = Ticket.objects.count()
+                request = APIRequestFactory().post('/api/v1/tickets/tickets/open/', data, format='json')
+                force_authenticate(request, self.applicant)
+                with transaction.atomic(), patch('rbac.permissions.RBACPermission.has_permission', return_value=True):
+                    response = TicketViewSet.as_view({'post': 'open'})(request)
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(str(response.data[0]),
+                                 '第 1 级审批排除申请人或授权用户后，无可用审批人。请调整审批人配置或选择其他流程。')
+                self.assertEqual(Ticket.objects.count(), count)
+
     @override_settings(TICKET_APPLY_ASSET_SCOPE='all', XPACK_LICENSE_IS_VALID=True,
                        CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED=False)
     def test_account_options_match_asset_and_submission_rules(self):
@@ -825,8 +851,8 @@ class TicketPluginTests(TestCase):
         with self.assertRaises(PermissionDenied):
             self.engine.approve(old_task, self.bob)
 
-    def test_applicant_manager_allows_delegation_and_excludes_applicant_and_beneficiary(self):
-        admin_flow = self.delegated_workflow(approver_type='applicant_manager', exclude_applicant=False)
+    def test_org_admin_allows_delegation_and_excludes_applicant_and_beneficiary(self):
+        admin_flow = self.delegated_workflow(exclude_applicant=False)
         admin = Role.objects.get(pk=BuiltinRole.org_admin.id)
         RoleBinding.objects_raw.bulk_create([
             RoleBinding(user=user, role=admin, org=self.org, scope='org')
@@ -967,6 +993,29 @@ class TicketPluginTests(TestCase):
                 self.assertEqual(reveal(self.applicant).status_code, 403)
             TicketSecretAccess.objects.filter(pk=grant.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
             self.assertEqual(reveal(self.applicant).status_code, 403)
+
+    def test_account_workflow_options_localize_defaults_and_preserve_custom_names(self):
+        account = self.create_account()
+        workflow = self.workflow('view_secret')
+        request = APIRequestFactory().get('/')
+        force_authenticate(request, self.applicant)
+        for creator, name, chinese_name in [
+            ('System', 'View account password', '查看账号密码'),
+            ('Legacy workflow import', 'View account password', '查看账号密码'),
+            ('Administrator', 'View account password', 'View account password'),
+            ('System', 'Custom password approval', 'Custom password approval'),
+        ]:
+            workflow.name, workflow.created_by = name, creator
+            workflow.save(update_fields=['name', 'created_by'])
+            for language, expected in [('zh', chinese_name), ('en', name)]:
+                with self.subTest(creator=creator, name=name, language=language), override(language), \
+                        patch.object(User, 'has_perm', return_value=True):
+                    response = AccountTicketSecretRequestAPI.as_view()(request, pk=account.pk)
+                    self.assertEqual(response.status_code, 200, response.data)
+                    names = {item['id']: item['name'] for item in response.data['workflows']}
+                    self.assertEqual(names[str(workflow.pk)], expected)
+            workflow.refresh_from_db()
+            self.assertEqual(workflow.name, name)
 
     def test_account_operation_starts_exact_password_ticket(self):
         account = self.create_account()
@@ -1247,6 +1296,13 @@ class TicketPluginTests(TestCase):
         self.assertEqual(self.plugin_action(ticket, 'read_reason').data, {'reason': 'Need access'})
         self.assertEqual(self.plugin_action(ticket, 'read_reason', data={'reason': 'Forged from client'}).status_code, 400)
 
+    def test_historical_general_type_label_does_not_enable_new_submissions(self):
+        ticket = Ticket.objects.create(title='Historical general', type='general', applicant=self.applicant,
+                                       org_id=self.org.id)
+        with override('en'):
+            self.assertEqual(TicketSerializer(ticket).data['type'], {'value': 'general', 'label': 'General'})
+        self.assertNotIn('general', PluginTicketApplySerializer().fields['type'].choices)
+
     def test_catalogue_and_user_options(self):
         factory = APIRequestFactory()
         request = factory.get('/api/v1/tickets/ticket-types/')
@@ -1254,6 +1310,7 @@ class TicketPluginTests(TestCase):
         response = TicketTypeViewSet.as_view({'get': 'list'})(request)
         self.assertEqual(response.status_code, 200)
         self.assertIn('view_secret', {item['type'] for item in response.data})
+        self.assertNotIn('general', {item['type'] for item in response.data})
         for org_id, status in [(self.org.id, 200), (self.other_org.id, 403)]:
             request = factory.get('/', {'org_id': org_id})
             force_authenticate(request, self.applicant)

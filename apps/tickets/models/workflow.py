@@ -2,12 +2,13 @@ from contextlib import contextmanager
 
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
+from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _, override
 
 from common.db.models import JMSBaseModel
 from orgs.mixins.models import JMSOrgBaseModel
 from tickets.plugins import ticket_type_choices
-from tickets.workflow.const import NodeType
+from tickets.workflow.const import NodeType, WorkflowStatus
 
 __all__ = ['Workflow', 'WorkflowVersion', 'WorkflowNode', 'WorkflowEdge']
 
@@ -16,6 +17,7 @@ class Workflow(JMSOrgBaseModel):
     name = models.CharField(max_length=128, verbose_name=_('Name'))
     type = models.CharField(max_length=64, choices=ticket_type_choices, verbose_name=_('Type'))
     enabled = models.BooleanField(default=False, verbose_name=_('Enabled'))
+    archived = models.BooleanField(default=False, db_default=False, editable=False, verbose_name=_('Archived'))
     is_system = models.BooleanField(default=False, editable=False)
     active_version = models.ForeignKey(
         'WorkflowVersion', null=True, blank=True, on_delete=models.PROTECT,
@@ -27,8 +29,8 @@ class Workflow(JMSOrgBaseModel):
 
     class Meta:
         verbose_name = _('Approval workflow')
-        default_permissions = ('add', 'change', 'view')
-        permissions = [('apply_asset_for_others', _('Apply for asset access on behalf of another user'))]
+        default_permissions = ('add', 'change', 'delete', 'view')
+        permissions = [('apply_assetforothers', _('Apply for asset access on behalf of another user'))]
         ordering = ['name', 'id']
         constraints = [
             models.UniqueConstraint(fields=['org_id', 'type', 'name'], name='tickets_workflow_org_name_uniq'),
@@ -38,9 +40,24 @@ class Workflow(JMSOrgBaseModel):
         return str(self.display_name)
 
     @property
+    def status(self):
+        if self.archived:
+            return WorkflowStatus.archived
+        return WorkflowStatus.enabled if self.enabled else WorkflowStatus.disabled
+
+    @property
+    def requires_acl_reviewers(self):
+        return bool(self.active_version_id and self.active_version.acl_reviewer_keys)
+
+    @property
     def display_name(self):
         if self.is_system and self.created_by == 'Legacy ticket import':
             return _('Legacy ticket approval')
+        if self.is_system:
+            if self.name.startswith('ACL combined '):
+                return _('Combined approval workflow')
+            if self.name.startswith(f'ACL {self.type} '):
+                return self.get_type_display()
         if self.created_by in ('System', 'Legacy workflow import'):
             with override(None):
                 source_name = str(self.get_type_display())
@@ -51,6 +68,15 @@ class Workflow(JMSOrgBaseModel):
         return self.name
 
     def node_display_name(self, node):
+        if node.type == 'end' and node.key == 'end' and node.name == 'end':
+            return _('End')
+        if self.is_system and node.type == 'approval' and node.name == 'Review':
+            if self.name.startswith(f'ACL {self.type} ') and node.key == 'review':
+                return _('Review')
+            if self.name.startswith('ACL combined '):
+                source = self._combined_source_nodes.get(node.key)
+                if source:
+                    return source.version.workflow.node_display_name(source)
         # Generated labels remain defaults when a workflow version is copied.
         if self.created_by in ('System', 'Legacy workflow import', 'Legacy ticket import'):
             labels = {'start': _('Start'), 'end': _('End'), 'approval': _('Approval'), 'cc': _('CC users')}
@@ -61,6 +87,20 @@ class Workflow(JMSOrgBaseModel):
                 return _('Approval {level}').format(level=level)
         return node.name
 
+    @cached_property
+    def _combined_source_nodes(self):
+        source_ids = self.migration_notes.get('source_versions', [])
+        versions = WorkflowVersion.objects.filter(pk__in=source_ids).select_related('workflow').prefetch_related('nodes')
+        by_id = {str(version.pk): version for version in versions}
+        # Composition keys follow source version order, then source node key order.
+        return {
+            f'p{index}_{offset}': node
+            for index, version_id in enumerate(source_ids) if version_id in by_id
+            for offset, node in enumerate(sorted(
+                by_id[version_id].nodes.all(), key=lambda item: item.key,
+            ))
+        }
+
     @classmethod
     def get_org_related_flows(cls, org_id):
         from orgs.models import Organization
@@ -68,7 +108,7 @@ class Workflow(JMSOrgBaseModel):
         with tmp_to_root_org():
             local = cls.objects.filter(org_id=org_id, is_system=False)
             inherited = cls.objects.filter(org_id=Organization.ROOT_ID)
-            for ticket_type, name in local.values_list('type', 'name'):
+            for ticket_type, name in local.filter(archived=False).values_list('type', 'name'):
                 inherited = inherited.exclude(type=ticket_type, name__iexact=name)
             return local | inherited
 
@@ -134,7 +174,7 @@ class DefinitionModel(JMSBaseModel):
 
 
 class WorkflowVersion(DefinitionModel):
-    workflow = models.ForeignKey(Workflow, on_delete=models.PROTECT, related_name='versions')
+    workflow = models.ForeignKey(Workflow, on_delete=models.CASCADE, related_name='versions')
     number = models.PositiveIntegerField()
     published_at = models.DateTimeField(null=True, editable=False)
 
@@ -145,6 +185,11 @@ class WorkflowVersion(DefinitionModel):
         constraints = [
             models.UniqueConstraint(fields=['workflow', 'number'], name='tickets_workflow_version_uniq'),
         ]
+
+    @cached_property
+    def acl_reviewer_keys(self):
+        return [node.key for node in self.nodes.all()
+                if node.type == 'approval' and node.config['approvers']['type'] == 'acl_reviewers']
 
     def as_definition(self):
         return {

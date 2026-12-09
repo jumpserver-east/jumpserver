@@ -3,7 +3,6 @@
 
 from __future__ import unicode_literals
 
-import datetime
 import os
 from typing import Callable
 from urllib.parse import urlparse, urlsplit, urlunsplit, urlencode
@@ -25,19 +24,22 @@ from django.views.generic.base import TemplateView, RedirectView
 from django.views.generic.edit import FormView
 
 from common.const import Language
-from common.utils import FlashMessageUtil, safe_next_url
+from common.utils import FlashMessageUtil, safe_next_url, get_logger
+from tickets.workflow.errors import WorkflowConfigurationError
 from users.utils import (
     redirect_user_first_login_or_index
 )
 from .. import mixins, errors
 from ..const import RSA_PRIVATE_KEY, RSA_PUBLIC_KEY, USER_LOGIN_GUARD_VIEW_REDIRECT_FIELD
-from ..forms import get_user_login_form_cls
+from ..forms import get_user_login_form_cls, LoginConfirmReasonForm
 from ..utils import get_auth_methods
 
 __all__ = [
     'UserLoginView', 'UserLogoutView',
     'UserLoginGuardView', 'UserLoginWaitConfirmView',
 ]
+
+logger = get_logger(__name__)
 
 
 class UserLoginContextMixin:
@@ -282,27 +284,38 @@ class UserLoginGuardView(mixins.AuthMixin, RedirectView):
 
     def login_it(self, user):
         auth_login(self.request, user)
-        # 如果设置了自动登录，那需要设置 session_id cookie 的有效期
-        if self.request.session.get('auto_login'):
-            age = self.request.session.get_expiry_age()
-            self.request.session.set_expiry(age)
 
     def get_redirect_url(self, *args, **kwargs):
         try:
             user = self.get_user_from_session()
             self.check_user_mfa_if_need(user)
-            self.check_user_login_confirm_if_need(user)
+            review_required = self.request.session.get('auth_confirm_required')
+            self.check_user_login_confirm_if_need(user, create_ticket=False)
         except (errors.CredentialError, errors.SessionEmptyError) as e:
             return self.format_redirect_url(self.login_url)
         except errors.MFARequiredError:
             return self.format_redirect_url(self.login_mfa_url)
         except errors.LoginConfirmBaseError:
             return self.format_redirect_url(self.login_confirm_url)
+        except WorkflowConfigurationError as exc:
+            logger.warning('Unable to start login approval for user %s: %s', user.pk, exc)
+            message = _('The login approval workflow is misconfigured. Unable to log in. Please contact your administrator.')
+            auth_logout(self.request)
+            self.send_auth_signal(success=False, username=user.username, reason=message)
+            return FlashMessageUtil.gen_message_url({
+                'title': _('Login confirm'), 'error': message,
+                'redirect_url': reverse('authentication:login') + '?admin=1',
+                'confirm_button': _('Login'), 'auto_redirect': False,
+            })
         except errors.MFAUnsetError as e:
             return e.url
         except errors.PasswordTooSimple as e:
             return e.url
         else:
+            if review_required and self.request.session.get('auth_third_party_required'):
+                # Reviewer exemptions can finish here without polling the approval API.
+                self.request.session['auth_third_party_done'] = 1
+                self.request.session.pop('auth_third_party_required', None)
             self.login_it(user)
             self.send_auth_signal(success=True, user=user)
             self.clear_auth_mark()
@@ -327,34 +340,68 @@ class UserLoginGuardView(mixins.AuthMixin, RedirectView):
         return response
 
 
-class UserLoginWaitConfirmView(TemplateView):
+@method_decorator(never_cache, name='dispatch')
+@method_decorator(csrf_protect, name='dispatch')
+class UserLoginWaitConfirmView(mixins.AuthMixin, FormView):
     template_name = 'authentication/login_wait_confirm.html'
+    form_class = LoginConfirmReasonForm
+
+    def get_success_url(self):
+        query = self.request.GET.urlencode()
+        url = reverse('authentication:login-guard')
+        return '{}?{}'.format(url, query) if query else url
+
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            self.user = self.get_user_from_session()
+            self.check_user_mfa_if_need(self.user)
+            self.check_user_login_confirm_if_need(self.user, create_ticket=False)
+        except (errors.CredentialError, errors.SessionEmptyError):
+            return redirect('authentication:login')
+        except errors.MFARequiredError:
+            return redirect('authentication:login-mfa')
+        except errors.MFAUnsetError as exc:
+            return redirect(exc.url)
+        except errors.LoginConfirmBaseError:
+            return super().dispatch(request, *args, **kwargs)
+        return redirect(self.get_success_url())
+
+    def form_valid(self, form):
+        try:
+            self.check_user_login_confirm_if_need(self.user, reason=form.cleaned_data['reason'])
+        except errors.LoginConfirmBaseError:
+            pass
+        except WorkflowConfigurationError as exc:
+            logger.warning('Unable to start login approval for user %s: %s', self.user.pk, exc)
+            message = _('The login approval workflow is misconfigured. Unable to log in. Please contact your administrator.')
+            auth_logout(self.request)
+            self.send_auth_signal(success=False, username=self.user.username, reason=message)
+            return redirect(FlashMessageUtil.gen_message_url({
+                'title': _('Login confirm'), 'error': message,
+                'redirect_url': reverse('authentication:login') + '?admin=1',
+                'confirm_button': _('Login'), 'auto_redirect': False,
+            }))
+        return redirect(self.get_success_url())
 
     def get_context_data(self, **kwargs):
-        from tickets.models import Ticket
         from tickets.const import TICKET_DETAIL_URL
-        ticket_id = self.request.session.get("auth_ticket_id")
-        if not ticket_id:
-            ticket = None
-        else:
-            ticket = Ticket.all().filter(pk=ticket_id).first()
+        ticket = self.get_ticket()
         context = super().get_context_data(**kwargs)
         if ticket:
-            timestamp_created = datetime.datetime.timestamp(ticket.date_created)
-            ticket_detail_url = TICKET_DETAIL_URL.format(id=ticket_id, type=ticket.type)
+            ticket_detail_url = TICKET_DETAIL_URL.format(id=ticket.id, type=ticket.type)
             assignees_display = ', '.join([str(assignee) for assignee in ticket.current_assignees])
             msg = format_html(
                 _("""Wait for <b>{}</b> confirm, You also can copy link to her/him <br/>
                   Don't close this page"""), assignees_display
             )
         else:
-            timestamp_created = 0
             ticket_detail_url = ''
-            msg = _("No ticket found")
+            msg = _('Login approval is required. You can provide a reason before submitting.')
         context.update({
+            "title": _('Login confirm'),
             "msg": msg,
-            "timestamp": timestamp_created,
-            "ticket_detail_url": ticket_detail_url
+            "ticket_detail_url": ticket_detail_url,
+            "ticket": ticket,
         })
         return context
 
@@ -378,6 +425,9 @@ class UserLogoutView(TemplateView):
     def get(self, request, *args, **kwargs):
         backend_logout_url = self.get_backend_logout_url()
         if backend_logout_url:
+            # Preserve provider logout data until its handler completes, while clearing local caches now.
+            from authentication.services.web_session_lock import clear_web_session_cache
+            clear_web_session_cache(request.session.session_key)
             return redirect(backend_logout_url)
 
         auth_logout(request)

@@ -26,6 +26,7 @@ from common.permissions import IsValidLicense
 from orgs.mixins.api import OrgBulkModelViewSet, OrgGenericViewSet
 from rbac.permissions import RBACPermission
 from .base import (
+    AccountPreviewMixin,
     AutomationAssetsListApi, AutomationRemoveAssetApi, AutomationAddAssetApi,
     AutomationNodeAddRemoveApi, AutomationExecutionViewSet
 )
@@ -38,7 +39,8 @@ __all__ = [
 ]
 
 
-class ChangeSecretAutomationViewSet(OrgBulkModelViewSet):
+class ChangeSecretAutomationViewSet(AccountPreviewMixin, OrgBulkModelViewSet):
+    preview_serializer = serializers.SecretAccountPreviewSerializer
     # The serializer keeps the credential write-only; these actions return
     # automation metadata rather than account secrets.
     chat_ai_safe_sensitive_actions = (
@@ -212,11 +214,15 @@ class ChangeSecretRecordViewSet(mixins.ListModelMixin, OrgGenericViewSet):
                 if not record or not record.account_id:
                     continue
                 verification_status = record.verification_status
+                from accounts.models import CredentialRotationRecord
+                rotation_requires_verification = CredentialRotationRecord.objects.filter(
+                    change_execution_id=record.execution_id,
+                ).exists()
                 if verification_status == ChangeSecretRecordStatusChoice.pending.value:
                     result['not_verified'] += 1
                     continue
                 if (
-                        not force
+                        (not force or rotation_requires_verification)
                         and verification_status
                         != ChangeSecretRecordStatusChoice.success.value
                 ):

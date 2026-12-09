@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
@@ -8,11 +9,20 @@ from assets.models.automations import (
     BaseAutomation as AssetBaseAutomation,
     AutomationExecution as AssetAutomationExecution
 )
+from .account_match import AccountMatchMixin
 
 __all__ = ['AccountBaseAutomation', 'AutomationExecution', 'ChangeSecretMixin']
 
 
 class AccountBaseAutomation(AssetBaseAutomation):
+    def execute(self, trigger='manual'):
+        from accounts.models import CredentialRotationRecord
+        from accounts.credential_rotation.execution import execute
+        rotation = CredentialRotationRecord.objects.filter(change_automation_id=self.id).first()
+        if rotation:
+            return execute(rotation.id)
+        return super().execute(trigger)
+
     class Meta:
         proxy = True
         verbose_name = _("Account automation task")
@@ -43,6 +53,9 @@ class AutomationExecution(AssetAutomationExecution):
 
             ('view_backupaccountexecution', _('Can view backup account execution')),
             ('add_backupaccountexecution', _('Can add backup account execution')),
+
+            ('view_verifyaccountexecution', _('Can view verify account execution')),
+            ('add_verifyaccountexecution', _('Can add verify account execution')),
         ]
 
     def __str__(self):
@@ -55,7 +68,7 @@ class AutomationExecution(AssetAutomationExecution):
         return manager
 
 
-class ChangeSecretMixin(SecretWithRandomMixin):
+class ChangeSecretMixin(AccountMatchMixin, SecretWithRandomMixin):
     ssh_key_change_strategy = models.CharField(
         choices=SSHKeyStrategy.choices,
         max_length=16,
@@ -72,24 +85,17 @@ class ChangeSecretMixin(SecretWithRandomMixin):
     class Meta:
         abstract = True
 
-    def gen_nonlocal_accounts(self, usernames, asset):
-        return []
+    @staticmethod
+    def eligible_accounts(accounts):
+        if settings.CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED:
+            accounts = accounts.filter(privileged=False).exclude(username__in=['root', 'administrator'])
+        return accounts
+
+    def candidate_accounts(self, assets):
+        return Account.objects.filter(asset__in=assets, secret_type=self.secret_type)
 
     def get_account_ids(self):
-        account_objs = []
-        usernames = self.accounts
-        assets = self.get_all_assets()
-        for asset in assets:
-            objs = self.gen_nonlocal_accounts(usernames, asset)
-            account_objs.extend(objs)
-
-        Account.objects.bulk_create(account_objs)
-
-        accounts = Account.objects.filter(asset__in=assets)
-        account_ids = accounts.filter(
-            username__in=usernames, secret_type=self.secret_type
-        ).values_list('id', flat=True)
-        return [str(_id) for _id in account_ids]
+        return [str(row['id']) for row in self.iter_matching_accounts(self.get_all_assets())]
 
     def to_attr_json(self):
         attr_json = super().to_attr_json()

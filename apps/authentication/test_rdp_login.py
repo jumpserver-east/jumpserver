@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.response import Response
 
 from accounts.const import SecretType
 from assets.models import Asset, Platform
@@ -66,7 +67,6 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
         self.token = Mock(
             id=uuid4(), pk=uuid4(), user=self.user, user_id=self.user.id,
             org_id=uuid4(), asset_id=uuid4(), is_reusable=False,
-            client_login_session_id=None,
             personal_credential_id=None, face_monitor_token='', type=ConnectionTokenType.USER,
             date_expired=self.now + timedelta(minutes=10),
             connect_method_object={'type': 'applet', 'value': 'weblite'},
@@ -111,8 +111,8 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
             patch.object(token_api, 'tmp_to_root_org', side_effect=nullcontext),
             patch.object(api.transaction, 'atomic', side_effect=nullcontext),
             patch.object(api.timezone, 'now', return_value=self.now),
-            patch.object(token_service, '_get_connection_token_secret',
-                         token_service._get_connection_token_secret.__wrapped__),
+            patch.object(api, 'get_connection_token_secret', token_service.get_connection_token_secret.__wrapped__),
+            patch.object(token_api, 'get_connection_token_secret', token_service.get_connection_token_secret.__wrapped__),
         ]:
             context.start()
             self.addCleanup(context.stop)
@@ -122,7 +122,7 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
         view = view_type()
         request = SimpleNamespace(user=user, data=data, authenticators=[])
         view.check_permissions(request)
-        return view.post(request)
+        return view.post.__wrapped__(view, request)
 
     def consume_ticket(self):
         if self.consumed:
@@ -153,7 +153,7 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
             get_token.assert_called_once_with(self.token.id)
             return response
 
-    def secret(self, data=None):
+    def secret(self, data: dict | None = None) -> Response:
         request = SimpleNamespace(
             user=self.razor, data={'id': str(self.token.id), **(data or {})},
         )
@@ -163,6 +163,7 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
                 patch.object(ConnectionToken.objects, 'filter'):
             token_objects.select_for_update.return_value.get.return_value = self.token
             serializer.return_value.data = self.connection_data
+            self.secret_context = serializer.return_value.context = {}
             return SuperConnectionTokenViewSet().get_secret_detail(request)
 
     def test_only_full_v2_credentials_are_accepted(self):
@@ -318,6 +319,14 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
         self.assertNotIn('remoteapplicationprogram:s', options)
         self.assertNotIn('remoteapplicationcmdline:s', options)
         self.applet.select_host.assert_called_once_with(self.user, self.token.asset)
+
+    def test_applet_option_denies_when_no_compatible_host_is_available(self):
+        self.applet.select_host.return_value = None
+        with self.assertRaisesMessage(
+            PermissionDenied, 'No compatible Applet host is available'
+        ):
+            self.applet_option()
+        self.cache.add.assert_not_called()
 
     def test_applet_option_does_not_add_transport_security_setting(self):
         self.host.platform.protocols[0].setting.pop('security')
@@ -544,15 +553,15 @@ class RDPLoginAuthorizationTests(SimpleTestCase):
         self.secret()
         self.token.expire.assert_called_once()
 
-    def test_existing_component_secret_forwards_ssh_public_key(self):
+    def test_existing_component_secret_forwards_ssh_public_key(self) -> None:
         public_key = 'synthetic-public-key'
         self.token.account_object.secret_type = SecretType.SSH_CERTIFICATE
         certificate = {'signed_key': 'synthetic-certificate', 'serial_number': '1'}
         with patch.object(token_service, 'sign_connection_token_ssh_certificate', return_value=certificate) as sign:
             self.secret(data={'public_key': public_key})
         sign.assert_called_once_with(self.token, public_key)
-        self.assertEqual(self.token.account_object.secret, certificate['signed_key'])
-        self.assertEqual(self.token.ssh_certificate, {'serial_number': '1'})
+        self.assertFalse(hasattr(self.token.account_object, 'secret'))
+        self.assertEqual(self.secret_context['ssh_certificate'], certificate)
 
     def test_personal_credential_inspection_keeps_existing_audit_semantics(self):
         self.token.personal_credential_id = uuid4()

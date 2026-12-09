@@ -59,6 +59,7 @@ SUPPORTED_ICON_SKINS = {
     'general',
     'file',
     'linux',
+    'macos',
 }
 
 class AssetManager(OrgManager):
@@ -438,9 +439,15 @@ class Asset(NodesRelationMixin, LabeledMixin, AbsConnectivity, JSONFilterMixin, 
         fake_node.is_node = False
         return fake_node
 
+    @property
+    def icon_url(self):
+        return self.platform.icon_url
+
     def get_icon_skin(self):
         if self.category == 'device':
             return 'switch'
+        if self.platform.name.lower() == 'macos':
+            return 'macos'
         platform_type = self.platform.type.lower()
         if platform_type in SUPPORTED_ICON_SKINS:
             return platform_type
@@ -465,6 +472,7 @@ class Asset(NodesRelationMixin, LabeledMixin, AbsConnectivity, JSONFilterMixin, 
                     'name': self.name,
                     'address': self.address,
                     'protocols': self.protocols,
+                    'icon_url': self.icon_url,
                 }
             }
         }
@@ -479,6 +487,9 @@ class Asset(NodesRelationMixin, LabeledMixin, AbsConnectivity, JSONFilterMixin, 
 
         for asset_id, protocol in asset_protocol:
             secret_types = set(protocol_secret_types_map.get(protocol, []))
+            if protocol == const.Protocol.svnc:
+                # The agent's transport identity lives alongside desktop password accounts.
+                secret_types.add('ssh_key')
             asset_secret_types_mapp[asset_id].update(secret_types)
 
         return [

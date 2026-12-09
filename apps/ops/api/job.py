@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+import shutil
 import uuid
 from collections import Counter
 from functools import partial
@@ -14,6 +16,7 @@ from django.utils.translation import gettext_lazy as _
 from rest_framework import mixins
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -30,7 +33,8 @@ from ops.filters import JobExecutionFilterSet, JobFilterSet
 from ops.models import Job, JobExecution, JMSPermedInventory
 from ops.models.job import check_upload_permission, match_rejected_login_asset_acl
 from ops.serializers.job import (
-    JobSerializer, JobExecutionSerializer, JobExecutionResultSerializer, FileSerializer, JobTaskStopSerializer
+    JobSerializer, JobExecutionSerializer, JobExecutionResultSerializer, FileSerializer, JobTaskStopSerializer,
+    FileUploadCancelSerializer,
 )
 from ops.utils import merge_nodes_and_assets
 
@@ -41,12 +45,14 @@ __all__ = [
 
 from ops.tasks import run_ops_job_execution
 from ops.variables import JMS_JOB_VARIABLE_HELP
-from ops.const import COMMAND_EXECUTION_DISABLED
+from ops.const import COMMAND_EXECUTION_DISABLED, LOGIN_ASSET_ACL_DENIED
 from orgs.mixins.api import OrgBulkModelViewSet
 from orgs.utils import tmp_to_org, get_current_org
 from perms.const import ActionChoices
 from perms.utils.asset_perm import PermAssetAccountsBatchUtil
 from jumpserver.settings import get_file_md5
+
+logger = logging.getLogger(__name__)
 
 
 def set_task_to_serializer_data(serializer, task_id):
@@ -58,13 +64,11 @@ def set_task_to_serializer_data(serializer, task_id):
 class LoginAssetACLCheckMixin:
 
     def check_login_asset_acls(self, user, assets, account, ip):
-        asset, acl = match_rejected_login_asset_acl(user, assets, account, ip)
+        asset, _acl = match_rejected_login_asset_acl(user, assets, account, ip)
         if not asset:
             return
-        raise PermissionDenied(_(
-            "Login to asset {}({}) is rejected by login asset ACL ({})".format(
-                asset.name, asset.address, acl
-            )
+        raise PermissionDenied(LOGIN_ASSET_ACL_DENIED.format(
+            asset=asset.name, address=asset.address
         ))
 
 
@@ -82,7 +86,7 @@ class JobViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
 
     def check_permissions(self, request):
         # job: upload_file
-        if self.action == 'upload' or request.data.get('type') == Types.upload_file:
+        if self.action in ('upload', 'cancel_upload') or request.data.get('type') == Types.upload_file:
             return super().check_permissions(request)
         # job: adhoc, playbook
         if not settings.SECURITY_COMMAND_EXECUTION:
@@ -117,16 +121,19 @@ class JobViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
 
     def run_job(self, job, serializer):
         execution = job.create_execution()
+        remote_addr = get_request_ip_or_data(self.request)
         if self._parameters:
             execution.parameters = JobExecutionSerializer().validate_parameters(self._parameters)
+        if job.type == Types.upload_file:
+            execution.parameters['upload_remote_addr'] = remote_addr
         execution.creator = self.request.user
         execution.save()
-        assets = merge_nodes_and_assets(job.nodes.all(), job.assets.all(), self.request.user)
+        assets = merge_nodes_and_assets(job.nodes.all(), list(job.assets.all()), self.request.user)
         self.check_login_asset_acls(
             self.request.user,
             assets,
             job.runas,
-            get_request_ip_or_data(self.request)
+            remote_addr
         )
 
         set_task_to_serializer_data(serializer, execution.id)
@@ -159,7 +166,8 @@ class JobViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
             permission_classes=[IsValidUser, ],
             throttle_classes=[FileTransferThrottle],
             url_path='upload')
-    def upload(self, request, *args, **kwargs):
+    @transaction.atomic
+    def upload(self, request: Request, *args: object, **kwargs: object) -> Response:
         uploaded_files = request.FILES.getlist('files')
         serializer = self.get_serializer(data=request.data)
 
@@ -179,27 +187,67 @@ class JobViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
                 status=400)
 
         job_id = request.data.get('job_id', '')
-        job = get_object_or_404(Job, pk=job_id, creator=request.user)
+        # Serialize upload finalization with cancellation, including after the client disconnects.
+        job = get_object_or_404(
+            Job.objects.select_for_update(), pk=job_id, creator=request.user, type=Types.upload_file
+        )
         job_args = json.loads(job.args)
+        if job_args.get('upload_cancelled'):
+            return Response({'error': _("Task canceled by user")}, status=409)
         src_path_info = []
-        upload_file_dir = safe_join(settings.SHARE_DIR, 'job_upload_file', job_id)
-        for uploaded_file in uploaded_files:
-            filename = uploaded_file.name
-            saved_path = safe_join(upload_file_dir, f'{filename}')
-            os.makedirs(os.path.dirname(saved_path), exist_ok=True)
-            with open(saved_path, 'wb+') as destination:
-                for chunk in uploaded_file.chunks():
-                    destination.write(chunk)
-            src_path_info.append({'filename': filename, 'md5': get_file_md5(saved_path)})
-        job_args['src_path_info'] = src_path_info
+        job_args['upload_id'] = str(uuid.uuid4())
+        upload_file_dir = safe_join(settings.SHARE_DIR, 'job_upload_file', f"{job.id}_{job_args['upload_id']}")
+        os.makedirs(upload_file_dir)
+        try:
+            for uploaded_file in uploaded_files:
+                filename = uploaded_file.name
+                saved_path = safe_join(upload_file_dir, f'{filename}')
+                with open(saved_path, 'wb+') as destination:
+                    for chunk in uploaded_file.chunks():
+                        destination.write(chunk)
+                src_path_info.append({'filename': filename, 'md5': get_file_md5(saved_path)})
+            job_args['src_path_info'] = src_path_info
+            job.args = json.dumps(job_args)
+            job.save()
+            self.run_job(job, serializer)
+            return Response({'task_id': serializer.data.get('task_id')}, status=201)
+        except Exception:
+            try:
+                shutil.rmtree(upload_file_dir)
+            except OSError:
+                logger.exception('Unable to clean upload directory %s', upload_file_dir)
+            raise
+
+    @action(methods=[POST], detail=False, serializer_class=FileUploadCancelSerializer,
+            permission_classes=[IsValidUser], url_path='cancel-upload')
+    @transaction.atomic
+    def cancel_upload(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        job = get_object_or_404(
+            Job.objects.select_for_update(), pk=serializer.validated_data['job_id'],
+            creator=request.user, type=Types.upload_file,
+        )
+        executions = list(job.executions.all())
+        if executions and all(execution.is_finished for execution in executions):
+            return Response({'cancelled': False, 'task_id': str(executions[0].id)})
+        job_args = json.loads(job.args)
+        job_args['upload_cancelled'] = True
         job.args = json.dumps(job_args)
         job.save()
-        self.run_job(job, serializer)
-        return Response({'task_id': serializer.data.get('task_id')}, status=201)
+        for execution in executions:
+            if execution.is_finished:
+                continue
+            execution.stop()
+            transaction.on_commit(
+                lambda task_id=str(execution.id): AsyncResult(task_id, app=app).revoke()
+            )
+        return Response({'cancelled': True})
 
 
 class JobExecutionViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
     serializer_class = JobExecutionSerializer
+    schema_included_actions = ('list', 'retrieve')
     http_method_names = ('get', 'post', 'head', 'options',)
     model = JobExecution
     search_fields = ('material',)
@@ -243,6 +291,8 @@ class JobExecutionViewSet(LoginAssetACLCheckMixin, OrgBulkModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        if getattr(self, 'swagger_fake_view', False):
+            return queryset.none()
         queryset = queryset.filter(creator=self.request.user)
         return queryset
 
@@ -338,12 +388,13 @@ class UsernameHintsAPI(APIView):
 
     @staticmethod
     def get_permed_account_usernames(
-        user, assets, action_required, protocols_required=None,
+        user, assets, action_required, protocols_required=None, query=None,
     ):
-        return PermAssetAccountsBatchUtil(
-            user
-        ).get_permitted_account_usernames(
-            assets, action_required, protocols_required,
+        return PermAssetAccountsBatchUtil(user).get_permitted_account_usernames(
+            assets,
+            action_required,
+            protocols_required=protocols_required,
+            query=query,
         )
 
     def post(self, request, **kwargs):
@@ -366,14 +417,9 @@ class UsernameHintsAPI(APIView):
             request.user,
             assets,
             action_required,
-            protocols_required,
+            protocols_required=protocols_required,
+            query=query,
         )
-        if query:
-            query = str(query).lower()
-            usernames = [
-                username for username in usernames
-                if query in username.lower()
-            ]
 
         counts = Counter(usernames)
         top_accounts = [

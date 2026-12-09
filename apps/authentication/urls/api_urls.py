@@ -6,7 +6,12 @@ from rest_framework.routers import DefaultRouter
 
 from .. import api
 from ..api.rdp_login import RDPLoginRedeemApi
-from ..api.client_login_session import ClientSessionActivityView, ClientSessionRevokeView
+from ..api.client_login_session import (
+    ClientSessionStatusView, ClientSessionRevokeView, ClientSessionUnlockView, ClientSessionLockView,
+)
+from ..api.web_session_lock import (
+    WebSessionStatusView, WebSessionLockView, WebSessionUnlockView,
+)
 from ..backends.passkey.urls import urlpatterns as passkey_urlpatterns
 
 app_name = 'authentication'
@@ -20,9 +25,16 @@ router.register('admin-connection-token', api.AdminConnectionTokenViewSet, 'admi
 router.register('confirm', api.UserConfirmationViewSet, 'confirm')
 router.register('ssh-key', api.SSHkeyViewSet, 'ssh-key')
 router.register('access-tokens', api.AccessTokenViewSet, 'access-token')
+router.register('user-agent-clients', api.UserAgentClientViewSet, 'user-agent-client')
 
 urlpatterns = [
-    path('client-login-session/activity/', ClientSessionActivityView.as_view(), name='client-login-session-activity'),
+    path('security-overview/', api.SecurityOverviewApi.as_view(), name='security-overview'),
+    path('web-session/status/', WebSessionStatusView.as_view(), name='web-session-status'),
+    path('session-lock/lock/', WebSessionLockView.as_view(), name='web-session-lock'),
+    path('session-lock/unlock/', WebSessionUnlockView.as_view(), name='web-session-unlock'),
+    path('client-login-session/lock/', ClientSessionLockView.as_view(), name='client-login-session-lock'),
+    path('client-login-session/status/', ClientSessionStatusView.as_view(), name='client-login-session-status'),
+    path('client-login-session/unlock/', ClientSessionUnlockView.as_view(), name='client-login-session-unlock'),
     path('client-login-session/revoke/', ClientSessionRevokeView.as_view(), name='client-login-session-revoke'),
     path('rdp-login/redeem/', RDPLoginRedeemApi.as_view(), name='rdp-login-redeem'),
     path('<str:backend>/qr/unbind/', api.QRUnBindForUserApi.as_view(), name='qr-unbind'),

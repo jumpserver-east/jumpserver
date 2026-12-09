@@ -10,7 +10,7 @@ from rest_framework import authentication, exceptions
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication as BaseOAuth2Authentication
 from oauth2_provider.models import get_access_token_model
 
-from accounts.models import IntegrationApplication
+from accounts.models import CredentialClientInstance, IntegrationApplication
 from common.auth import signature
 from common.auth.cache import BEARER_TOKEN_KEY, valid_token_format, valid_uuid
 from common.decorators import merge_delay_run
@@ -120,11 +120,11 @@ class PrivateTokenAuthentication(authentication.TokenAuthentication):
 
 
 class OAuth2Authentication(BaseOAuth2Authentication):
-    touch_client_login_session = False
+    allow_locked_client_session = False
 
     def authenticate(self, request):
         from authentication.services.client_login_session import (
-            ClientSessionExpired, expired_session_from_receipt, validate_access_token,
+            ClientSessionExpired, ClientSessionLocked, expired_session_from_receipt, validate_access_token,
         )
 
         user_token = super().authenticate(request)
@@ -141,17 +141,27 @@ class OAuth2Authentication(BaseOAuth2Authentication):
         if user_token:
             _, token = user_token
             try:
-                request.client_login_session = validate_access_token(
-                    token, touch=self.touch_client_login_session and request.method == 'POST',
-                )
+                request.client_login_session = validate_access_token(token)
             except ClientSessionExpired as error:
                 request._request.expired_client_login_session_id = error.session_id
                 raise
+            session = request.client_login_session
+            # Identity-only bootstrap is needed to restore a locked account; asset/business APIs remain blocked.
+            bootstrap = (
+                request.headers.get('X-JMS-Check-Session-Lock') != '1' and request.method == 'GET'
+                and request.path_info in (
+                    '/api/v1/users/profile/', '/api/v1/users/profile/permissions/',
+                    '/api/v1/orgs/orgs/current/', '/api/v1/settings/public/',
+                )
+            )
+            if session and session.is_locked and not (self.allow_locked_client_session or bootstrap):
+                raise ClientSessionLocked(session)
             update_token_last_used.delay(tokens=(token,))
         return user_token
 
 
 class SessionAuthentication(authentication.SessionAuthentication):
+    allow_locked_web_session = False
     def authenticate(self, request):
         """
         Returns a `User` if the request session currently has a logged in user.
@@ -172,7 +182,20 @@ class SessionAuthentication(authentication.SessionAuthentication):
             except exceptions.AuthenticationFailed:
                 return None
 
-        # CSRF passed with authenticated user
+        # Components use strict profile checks; only UI identity bootstrap may bypass the lock.
+        bootstrap = (
+            request.headers.get('X-JMS-Check-Session-Lock') != '1' and request.method == 'GET'
+            and request.path_info in (
+                '/api/v1/users/profile/', '/api/v1/users/profile/permissions/',
+                '/api/v1/orgs/orgs/current/', '/api/v1/settings/public/',
+            )
+        )
+        if not self.allow_locked_web_session and not bootstrap:
+            from authentication.services.web_session_lock import WebSessionLocked
+            from common.sessions import policy_locked
+
+            if policy_locked(request.session.login_policy):
+                raise WebSessionLocked()
         return user, None
 
 
@@ -232,11 +255,32 @@ class ServiceAuthentication(signature.SignatureAuthentication):
             return None, None
         return obj, obj.secret
 
+    @staticmethod
+    def get_ip_group(obj):
+        return obj.ip_group
+
     def is_ip_allow(self, key_id, request):
         obj = self.get_object(key_id)
-        if not contains_ip(get_request_ip(request), obj.ip_group):
+        if not obj:
             return False
-        return True
+        return contains_ip(get_request_ip(request), self.get_ip_group(obj))
 
     def after_authenticate_update_date(self, user):
         update_service_integration_last_used.delay((user.id,))
+
+
+class CredentialAgentAuthentication(ServiceAuthentication):
+    source = 'jms-pam-agent'
+
+    def get_object(self, key_id):
+        return CredentialClientInstance.objects.filter(
+            id=key_id, type=CredentialClientInstance.Type.agent,
+            is_active=True, application__is_active=True,
+        ).select_related('application').first()
+
+    @staticmethod
+    def get_ip_group(obj):
+        return obj.application.ip_group
+
+    def after_authenticate_update_date(self, user):
+        update_service_integration_last_used.delay((user.application_id,))

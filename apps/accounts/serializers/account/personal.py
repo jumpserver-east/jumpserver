@@ -9,15 +9,21 @@ from accounts.personal_credentials import (
     PERSONAL_CREDENTIAL_SECRET_CHOICES,
     PersonalCredentialVersionConflict,
     get_personal_credential_permission_context,
+    update_personal_credential,
     validate_personal_credential_secret_type,
+    validate_personal_credential_ssh_key,
     validate_personal_credential_username,
 )
-from accounts.utils import validate_account_username, validate_ssh_key
+from accounts.utils import validate_account_username
 from assets.const import Connectivity, Protocol
 from assets.models import Asset
 from common.serializers import CommonModelSerializer
 from common.serializers.fields import EncryptedField, LabeledChoiceField, ObjectRelatedField
 from orgs.utils import current_org, tmp_to_org
+
+
+class PersonalCredentialSecretSerializer(serializers.Serializer):
+    secret = serializers.CharField(read_only=True, label=_('Secret'))
 
 
 class PersonalAssetCredentialSerializer(CommonModelSerializer):
@@ -132,7 +138,7 @@ class PersonalAssetCredentialSerializer(CommonModelSerializer):
             })
         validate_personal_credential_secret_type(platform_protocol, secret_type)
         if secret_type == SecretType.SSH_KEY and attrs.get('secret'):
-            attrs['secret'] = validate_ssh_key(attrs['secret'])
+            attrs['secret'] = validate_personal_credential_ssh_key(attrs['secret'])
         return attrs
 
     @transaction.atomic
@@ -207,12 +213,10 @@ class PersonalAssetCredentialSerializer(CommonModelSerializer):
             )
             if locked.version != expected_version:
                 raise PersonalCredentialVersionConflict()
-            validated_data['version'] = locked.version + 1
-            validated_data['updated_by'] = str(request.user)
-            validated_data['connectivity'] = Connectivity.UNKNOWN
-            validated_data['date_verified'] = None
             try:
-                return super().update(locked, validated_data)
+                return update_personal_credential(
+                    locked, user=request.user, updates=validated_data,
+                )
             except IntegrityError as error:
                 raise serializers.ValidationError({
                     'username': _('A personal credential with these fields already exists')

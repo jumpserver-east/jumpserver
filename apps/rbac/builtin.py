@@ -43,6 +43,7 @@ system_user_perms += (user_perms + _view_all_joined_org_perms)
 
 _auditor_perms = (
     ('rbac', 'menupermission', 'view', 'audit'),
+    ('rbac', 'menupermission', 'view', 'usercredential'),
     ('rbac', 'menupermission', 'view', 'auditreport'),
     ('rbac', 'menupermission', 'view', 'activityreport'),
     ('rbac', 'menupermission', 'view', 'securityreport'),
@@ -57,11 +58,14 @@ _auditor_perms = (
     ('assets', 'asset', 'view', 'asset'),
     ('users', 'user', 'view', 'user'),
     ('audits', '*', '*', '*'),
+    ('chat_ai', 'auditconversation', 'view', 'auditconversation'),
     ('audits', 'joblog', '*', '*'),
     ('terminal', 'commandstorage', 'view', 'commandstorage'),
     ('terminal', 'sessionreplay', 'view,download', 'sessionreplay'),
     ('terminal', 'session', '*', '*'),
     ('terminal', 'command', '*', '*'),
+    ('terminal', 'agentsession', 'view', 'agentsession'),
+    ('terminal', 'agentaction', 'view', 'agentaction'),
 )
 
 auditor_perms = user_perms + _auditor_perms

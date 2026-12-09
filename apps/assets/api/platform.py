@@ -9,14 +9,18 @@ from django_filters import rest_framework as filters
 from rest_framework import generics
 from rest_framework import serializers
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.serializers import ValidationError
 
 from assets.const import AllTypes
+from assets.icons import PLATFORM_ICONS, icon_url
 from assets.models import (
     Platform, PlatformPackage, Node, Asset, PlatformProtocol, PlatformAutomation,
 )
-from assets.serializers import PlatformSerializer, PlatformProtocolSerializer, PlatformListSerializer
+from assets.serializers import (
+    PlatformSerializer, PlatformProtocolSerializer, PlatformProtocolCreateSerializer, PlatformListSerializer,
+)
 from assets.utils.platform_package import (
     locate_package_root,
 )
@@ -29,6 +33,9 @@ from rbac.models import RoleBinding
 __all__ = ['AssetPlatformViewSet', 'PlatformAutomationMethodsApi', 'PlatformProtocolViewSet']
 
 
+def _check_platform_editable(platform):
+    if platform.internal:
+        raise PermissionDenied({"detail": gettext("Internal platform")})
 
 
 class PlatformFilter(filters.FilterSet):
@@ -57,6 +64,7 @@ class AssetPlatformViewSet(JMSModelViewSet):
     search_fields = ['name']
     ordering = ['-internal', 'name']
     rbac_perms = {
+        'icons': 'assets.add_platform | assets.change_platform',
         'categories': 'assets.view_platform',
         'type_constraints': 'assets.view_platform',
         'ops_methods': 'assets.view_platform',
@@ -64,6 +72,19 @@ class AssetPlatformViewSet(JMSModelViewSet):
         'upload': 'assets.add_platform',
     }
     page_no_limit = True
+
+    @action(methods=['get'], detail=False)
+    def icons(self, request, *args, **kwargs):
+        default = Platform(
+            category=request.query_params.get('category', 'host'),
+            type=request.query_params.get('type', 'linux'),
+        )
+        return Response([{
+            'value': '', 'label': gettext('Default'), 'icon_url': default.default_icon_url,
+        }] + [
+            {'value': key, 'label': label, 'icon_url': icon_url(key)}
+            for key, (label, _) in PLATFORM_ICONS.items()
+        ])
 
     def get_queryset(self):
         # 因为没有走分页逻辑，所以需要这里 prefetch
@@ -102,7 +123,10 @@ class AssetPlatformViewSet(JMSModelViewSet):
                     'clone_from': _('The cloned platform category and type must match the source')
                 })
 
-        platform = serializer.save()
+        defaults = {'icon': source.resolved_icon} if source and 'icon' not in serializer.validated_data else {}
+        if source and 'icon' not in serializer.validated_data and 'icon_file' not in serializer.validated_data:
+            defaults['icon_file'] = source.icon_file.name
+        platform = serializer.save(**defaults)
         if source and source.package_id:
             platform.package = source.package
             platform.save(update_fields=['package'])
@@ -115,10 +139,8 @@ class AssetPlatformViewSet(JMSModelViewSet):
             return super().check_permissions(request)
 
     def check_object_permissions(self, request, obj):
-        if request.method.lower() in ['delete', 'put', 'patch'] and obj.internal:
-            self.permission_denied(
-                request, message={"detail": gettext("Internal platform")}
-            )
+        if request.method.lower() in ['delete', 'put', 'patch']:
+            _check_platform_editable(obj)
         return super().check_object_permissions(request, obj)
 
     @action(methods=['post'], detail=False, url_path='filter-nodes-assets')
@@ -190,11 +212,19 @@ class AssetPlatformViewSet(JMSModelViewSet):
 
 class PlatformProtocolViewSet(JMSModelViewSet):
     queryset = PlatformProtocol.objects.all()
-    serializer_class = PlatformProtocolSerializer
+    serializer_classes = {
+        'post': PlatformProtocolCreateSerializer,
+        'default': PlatformProtocolSerializer,
+    }
     filterset_fields = ['name', 'platform__name']
     rbac_perms = {
-        '*': 'assets.add_platform'
+        'create': 'assets.change_platform',
+        '*': 'assets.add_platform',
     }
+
+    def perform_create(self, serializer):
+        _check_platform_editable(serializer.validated_data['platform'])
+        super().perform_create(serializer)
 
 
 class PlatformAutomationMethodsApi(generics.ListAPIView):

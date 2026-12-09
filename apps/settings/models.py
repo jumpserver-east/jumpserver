@@ -92,7 +92,13 @@ class Setting(models.Model):
         setting_changed.send(sender=cls, name=name, item=item)
 
     def refresh_setting(self):
+        # This limit is configured in config.yml; an old UI setting must not override it.
+        if self.name == 'APPLICATION_ACCOUNT_SCOPE_LIMIT':
+            return
         value = self.cleaned_value
+        if self.name == 'SESSION_SAVE_EVERY_REQUEST':
+            settings.SESSION_SAVE_EVERY_REQUEST = False
+            return
         setattr(settings, self.name, value)
         self.refresh_ldap_timeout_if_need(value)
         self.refresh_keycloak_to_openid_if_need()
@@ -208,5 +214,6 @@ class LeakPasswords(models.Model):
     password = models.CharField(max_length=1024, verbose_name=_("Password"))
 
     class Meta:
+        verbose_name = _('Leaked passwords')
         db_table = 'passwords'
         managed = False

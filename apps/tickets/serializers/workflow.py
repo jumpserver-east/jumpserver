@@ -1,17 +1,28 @@
 from django.utils.translation import gettext
+from django.utils.translation import gettext_lazy as _
 from django.db import transaction
 from rest_framework import serializers
 
-from orgs.utils import current_org
+from common.serializers.fields import LabeledChoiceField
+from orgs.models import Organization
+from orgs.utils import current_org, tmp_to_root_org
+from rbac.models import Role
 from tickets.models import Workflow, WorkflowVersion, WorkflowInstance, WorkflowNodeInstance, ApprovalTask, WorkflowEvent
+from tickets.workflow.const import WorkflowStatus
 from tickets.workflow.definition import validate_definition
+from tickets.workflow.errors import WorkflowConflict
+from tickets.workflow.publication import publish_workflow
+from tickets.workflow.preview import upcoming_nodes
 from tickets.plugins import ticket_plugins
 
 
 class WorkflowSerializer(serializers.ModelSerializer):
+    status = LabeledChoiceField(choices=WorkflowStatus.choices, read_only=True, label=_('Status'))
     display_name = serializers.CharField(read_only=True)
+    org_name = serializers.CharField(read_only=True, label=_('Org name'), default='')
     type_label = serializers.CharField(source='get_type_display', read_only=True)
     active_version_number = serializers.IntegerField(source='active_version.number', read_only=True, default=None)
+    expected_version = serializers.IntegerField(min_value=0, required=False, write_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -19,21 +30,34 @@ class WorkflowSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Workflow
-        fields = ['id', 'name', 'display_name', 'type', 'type_label', 'enabled', 'comment', 'org_id', 'active_version',
-                  'active_version_number', 'legacy_flow_id', 'migration_notes', 'created_by', 'date_created', 'date_updated']
+        fields = ['id', 'name', 'display_name', 'type', 'type_label', 'enabled', 'archived', 'status', 'comment', 'org_id', 'org_name',
+                  'active_version', 'active_version_number', 'expected_version', 'legacy_flow_id', 'migration_notes',
+                  'created_by', 'date_created', 'date_updated']
         read_only_fields = ['org_id', 'active_version', 'legacy_flow_id', 'migration_notes',
                             'created_by', 'date_created', 'date_updated']
         # Organization is supplied by the server, not the request body.
         validators = []
 
     def validate(self, attrs):
+        if self.instance and self.instance.archived:
+            raise WorkflowConflict(gettext(
+                'This workflow is archived and cannot be edited or published. Refresh the page to view it.'
+            ))
+        current = self.instance.active_version.number if self.instance and self.instance.active_version_id else 0
+        if 'expected_version' in attrs and attrs['expected_version'] != current:
+            raise WorkflowConflict(gettext('A newer version was published. Reload before publishing.'))
         if self.instance and 'type' in attrs and attrs['type'] != self.instance.type and self.instance.versions.exists():
             raise serializers.ValidationError({'type': gettext('A published workflow cannot change ticket type.')})
         if attrs.get('enabled') and (not self.instance or not self.instance.active_version_id):
             raise serializers.ValidationError({'enabled': gettext('Publish a version before enabling the workflow.')})
-        org_id = self.instance.org_id if self.instance else current_org.id
+        org_id = self.instance.org_id if self.instance and current_org.is_root() else current_org.id
+        ticket_type = attrs.get('type', getattr(self.instance, 'type', ''))
+        if ticket_type == 'login_confirm' and org_id != Organization.ROOT_ID:
+            raise serializers.ValidationError({'type': gettext(
+                'Login confirmation workflows can only be configured in the global organization.'
+            )})
         qs = Workflow.objects.filter(org_id=org_id, name=attrs.get('name', getattr(self.instance, 'name', '')),
-                                     type=attrs.get('type', getattr(self.instance, 'type', '')))
+                                     type=ticket_type)
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
@@ -41,14 +65,34 @@ class WorkflowSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
+        validated_data.pop('expected_version', None)
         return super().create({**validated_data, 'org_id': current_org.id,
                                'created_by': str(self.context['request'].user)[:128]})
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        if instance.org_id == Organization.ROOT_ID and not current_org.is_root():
+            # Editing an inherited flow must never change another organization's approvals.
+            with tmp_to_root_org():
+                instance = Workflow.objects.select_for_update().get(pk=instance.pk)
+            self.instance = instance
+            self.validate(validated_data)
+            validated_data.pop('expected_version', None)
+            local = Workflow.objects.create(
+                name=validated_data.get('name', instance.name), type=validated_data.get('type', instance.type),
+                comment=instance.comment, enabled=instance.enabled,
+                migration_notes=instance.migration_notes,
+                created_by=str(self.context['request'].user)[:128],
+            )
+            if instance.active_version_id:
+                publish_workflow(local, instance.active_version.as_definition(),
+                                 actor=self.context['request'].user, expected_version=0)
+                local.refresh_from_db()
+            instance = local
         instance = Workflow.objects.select_for_update().get(pk=instance.pk)
         self.instance = instance
         self.validate(validated_data)
+        validated_data.pop('expected_version', None)
         return super().update(instance, validated_data)
 
 
@@ -57,7 +101,7 @@ class WorkflowPublishSerializer(serializers.Serializer):
     definition = serializers.JSONField()
 
     def validate_definition(self, value):
-        return validate_definition(value)
+        return validate_definition(value, require_approval_on_every_path=True)
 
 
 class WorkflowVersionSerializer(serializers.ModelSerializer):
@@ -124,8 +168,27 @@ class WorkflowInstanceSerializer(serializers.ModelSerializer):
 
 
 class WorkflowInstanceDetailSerializer(WorkflowInstanceSerializer):
+    workflow_name = serializers.CharField(source='version.workflow.display_name', read_only=True)
+    workflow_is_system = serializers.BooleanField(
+        source='version.workflow.is_system', read_only=True,
+    )
+    approver_role_names = serializers.SerializerMethodField()
     nodes = WorkflowNodeInstanceSerializer(source='node_instances', many=True, read_only=True)
+    upcoming_nodes = serializers.SerializerMethodField()
     resource_adjustment = serializers.SerializerMethodField()
+
+    @staticmethod
+    def get_approver_role_names(instance):
+        role_ids = set()
+        for node in instance.version.nodes.all():
+            approvers = node.config.get('approvers', {})
+            if approvers.get('type') == 'role':
+                role_ids.update(approvers['value'])
+        return {str(role.pk): str(role.display_name) for role in Role.objects.filter(pk__in=role_ids)}
+
+    @staticmethod
+    def get_upcoming_nodes(instance):
+        return upcoming_nodes(instance)
 
     def get_resource_adjustment(self, instance):
         from tickets.workflow.resources import adjustment_status
@@ -133,7 +196,10 @@ class WorkflowInstanceDetailSerializer(WorkflowInstanceSerializer):
         return adjustment_status(instance, request.user if request else None)
 
     class Meta(WorkflowInstanceSerializer.Meta):
-        fields = WorkflowInstanceSerializer.Meta.fields + ['context', 'nodes', 'resource_adjustment']
+        fields = WorkflowInstanceSerializer.Meta.fields + [
+            'workflow_name', 'workflow_is_system', 'approver_role_names', 'context', 'nodes',
+            'upcoming_nodes', 'resource_adjustment',
+        ]
         read_only_fields = fields
 
 

@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from accounts.utils import validate_account_username
 from accounts.const import AliasAccount
+from assets.const import Protocol
 from common.utils import get_request_ip_or_data
 from common.serializers import CommonModelSerializer
 from common.serializers.fields import EncryptedField
@@ -72,15 +73,18 @@ class ConnectionACLBatchInputSerializer(ConnectionACLInputSerializer):
 
 
 class ConnectionTokenSerializer(OrgResourceModelSerializerMixin):
-    account_preparation_required = serializers.SerializerMethodField()
+    account_preparation_required = serializers.SerializerMethodField(label=_('Account preparation required'))
     acl = serializers.SerializerMethodField()
-    is_active = serializers.SerializerMethodField()
+    is_active = serializers.SerializerMethodField(label=_('Active'))
     expire_time = serializers.IntegerField(read_only=True, label=_('Expired time'))
     input_secret = EncryptedField(
         label=_("Input secret"), max_length=40960, required=False, allow_blank=True
     )
     from_ticket_info = serializers.SerializerMethodField(label=_("Ticket info"))
-    actions = ActionChoicesField(read_only=True, label=_("Actions"))
+    actions = ActionChoicesField(
+        read_only=True, label=_("Actions"),
+        help_text=_("Granted actions, calculated from asset permissions."),
+    )
     save_personal_credential = serializers.BooleanField(
         required=False, default=False, write_only=True,
         label=_("Save personal credential"),
@@ -108,10 +112,21 @@ class ConnectionTokenSerializer(OrgResourceModelSerializerMixin):
             # 普通 Token 不支持指定 user
             'user', 'expire_time', 'is_expired', 'date_expired',
             'user_display', 'asset_display', 'is_active',
-            'comment', 'client_login_session',
+            'comment',
         ]
         fields = fields_small + read_only_fields
         extra_kwargs = {
+            'asset': {
+                'required': True, 'allow_null': False,
+                'help_text': _('Asset ID. Required when creating a connection token.'),
+            },
+            'account': {
+                'help_text': _('Account ID, or a virtual account alias such as @INPUT, @USER or @ANON.'),
+            },
+            'protocol': {
+                'default': Protocol.ssh,
+                'help_text': _('Connection protocol. Defaults to ssh when omitted.'),
+            },
             'face_monitor_token': {'read_only': True},
             'personal_credential_id': {'required': False, 'allow_null': True},
             'from_ticket': {'read_only': True},
@@ -154,7 +169,11 @@ class ConnectionTokenSerializer(OrgResourceModelSerializerMixin):
 
     def create(self, validated_data):
         request = self.context.get('request')
-        if request:
+        if self.context.get('verified_remote_addr') is not None:
+            # Set only by the internal connection service after component
+            # authentication, never from a submitted serializer field.
+            validated_data['remote_addr'] = self.context['verified_remote_addr']
+        elif request:
             validated_data['remote_addr'] = get_request_ip_or_data(request)
         return super().create(validated_data)
 

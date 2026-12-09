@@ -9,6 +9,7 @@ from django.core.management import call_command
 from django.db import transaction
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
+from django.utils.translation import override
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -75,6 +76,7 @@ class WorkflowDefinitionTests(SimpleTestCase):
             {'strategy': 'quorum', 'required': True}, {'timeout_action': 'approve'},
             {'timeout': -1}, {'allow_transfer': 'true'}, {'approvers': {'type': []}},
             {'approvers': {'type': 'user', 'value': ['not-a-uuid']}}, {'script': 'print(1)'},
+            {'approvers': {'type': 'applicant_manager'}},
         ]:
             definition = deepcopy(self.definition)
             definition['nodes'][1]['config'].update(spec)
@@ -91,6 +93,44 @@ class WorkflowDefinitionTests(SimpleTestCase):
         for definition in cases:
             with self.subTest(definition=definition), self.assertRaises(WorkflowConfigurationError):
                 validate_definition(definition)
+
+    def test_approval_timeout_requires_whole_minutes(self):
+        for seconds in (0, 60, 120, 31536000):
+            definition = deepcopy(self.definition)
+            definition['nodes'][1]['config']['timeout'] = seconds
+            with self.subTest(seconds=seconds):
+                self.assertEqual(validate_definition(definition)['nodes'][1]['config']['timeout'], seconds)
+        for seconds in (1, 59, 61, -60, 31536060, 60.0, True, None):
+            definition = deepcopy(self.definition)
+            definition['nodes'][1]['config']['timeout'] = seconds
+            with self.subTest(seconds=seconds), self.assertRaises(WorkflowConfigurationError):
+                validate_definition(definition)
+
+    def test_quorum_counts_unique_specified_users(self):
+        user = User(id=uuid4())
+        for users in ([user], [user, user]):
+            with self.subTest(users=users), override('en'), self.assertRaisesMessage(
+                    WorkflowConfigurationError, 'Select at least 2 approvers; currently 1 selected.'):
+                validate_definition(approval_definition(users, strategy='quorum', required=2))
+        definition = approval_definition([user], strategy='quorum', required=2)
+        definition['nodes'][1]['config']['approvers']['value'] = str(user.pk)
+        with self.assertRaises(WorkflowConfigurationError):
+            validate_definition(definition)
+        definition = validate_definition(approval_definition(
+            [user, User(id=uuid4())], strategy='quorum', required=2,
+        ))
+        self.assertEqual(definition['nodes'][1]['config']['required'], 2)
+
+    def test_quorum_does_not_count_dynamic_resolver_ids_as_users(self):
+        for kind in ('user_group', 'role', 'org_admin', 'asset_owner'):
+            approvers = {'type': kind}
+            if kind in ('user_group', 'role'):
+                approvers['value'] = [str(uuid4())]
+            with self.subTest(kind=kind):
+                definition = validate_definition(approval_definition(
+                    [], approvers=approvers, strategy='quorum', required=2,
+                ))
+                self.assertEqual(definition['nodes'][1]['config']['required'], 2)
 
     def test_rejects_disconnected_cycle_and_missing_condition_branch(self):
         graph = deepcopy(self.definition)
@@ -148,7 +188,7 @@ class WorkflowDefinitionTests(SimpleTestCase):
         self.assertTrue(evaluate_condition({'field': 'request.duration', 'operator': 'exists', 'value': False}, {}))
 
 
-class WorkflowTests(TestCase):
+class WorkflowFixture(TestCase):
     @classmethod
     def setUpTestData(cls):
         with tmp_to_root_org():
@@ -167,6 +207,11 @@ class WorkflowTests(TestCase):
                 for user in users
             ])
             cls.platform = Platform.objects.create(name='Workflow test platform', category='host', type='linux')
+
+
+class WorkflowTests(WorkflowFixture):
+    # Other test classes reuse this classmethod descriptor from __dict__.
+    setUpTestData = WorkflowFixture.__dict__['setUpTestData']
 
     def setUp(self):
         context = tmp_to_org(self.org)
@@ -299,9 +344,10 @@ class WorkflowTests(TestCase):
     def test_missing_approvers_and_impossible_quorum_fail_closed_with_audit(self):
         for config in [
             {'approvers': {'type': 'user', 'value': [str(self.outsider.pk)]}},
-            {'strategy': 'quorum', 'required': 3},
+            {'strategy': 'quorum', 'required': 2,
+             'approvers': {'type': 'user', 'value': [str(self.alice.pk), str(self.applicant.pk)]}},
             {'approvers': {'type': 'asset_owner'}},
-            {'approvers': {'type': 'applicant_manager'}},
+            {'approvers': {'type': 'org_admin'}},
             {'approvers': {'type': 'user', 'value': [str(self.applicant.pk)]}},
         ]:
             with self.subTest(config=config):
@@ -310,7 +356,7 @@ class WorkflowTests(TestCase):
                 self.assertEqual(instance.events.filter(type='workflow.error').count(), 1)
                 self.assertFalse(ApprovalTask.objects.filter(node_instance__instance=instance, state='pending').exists())
 
-    def test_applicant_manager_resolves_ticket_organization_admins(self):
+    def test_org_admin_resolves_ticket_organization_admins(self):
         admin, _ = Role.objects.get_or_create(id=BuiltinRole.org_admin.id,
                                               defaults={'name': 'OrgAdmin', 'scope': 'org'})
         RoleBinding.objects_raw.bulk_create([
@@ -318,13 +364,65 @@ class WorkflowTests(TestCase):
             for org, user in [(self.org, self.alice), (self.org, self.applicant),
                               (self.other_org, self.bob), (self.other_org, self.outsider)]
         ])
-        workflow = self.create_workflow(approvers={'type': 'applicant_manager'})
-        for context in ({}, {'applicant': {'manager_id': str(self.carol.pk)}}):
-            with self.subTest(context=context), tmp_to_root_org():
-                instance = self.start(workflow, context=context)
-            self.assertEqual(instance.state, 'running')
-            self.assertEqual(set(ApprovalTask.objects.filter(node_instance__instance=instance)
-                                 .values_list('assignee_id', flat=True)), {self.alice.pk})
+        workflow = self.create_workflow(approvers={'type': 'org_admin'})
+        with tmp_to_root_org():
+            instance = self.start(workflow)
+        self.assertEqual(instance.state, 'running')
+        self.assertEqual(set(ApprovalTask.objects.filter(node_instance__instance=instance)
+                             .values_list('assignee_id', flat=True)), {self.alice.pk})
+
+    def test_empty_approver_group_is_not_reported_as_an_exclusion(self):
+        group = UserGroup.objects.create(name='Empty reviewers')
+        with override('en'):
+            instance = self.start(approvers={'type': 'user_group', 'value': [str(group.pk)]})
+        self.assertEqual(instance.state, 'error')
+        self.assertEqual(instance.events.get(type='workflow.error').data['detail'],
+                         'An approval node must resolve between 1 and 1000 eligible approvers.')
+
+    def test_excluded_approver_error_identifies_the_current_approval_level(self):
+        definition = approval_definition([self.alice], levels=2)
+        definition['nodes'][2]['config']['approvers']['value'] = [str(self.applicant.pk)]
+        with override('en'):
+            instance = self.start(self.create_workflow(definition))
+            task = self.task(instance, self.alice)
+            self.assertEqual(self.engine.approve(task, self.alice).state, 'error')
+        self.assertEqual(instance.events.get(type='workflow.error').data['detail'],
+                         'Approval 2 has no eligible approvers after excluding the applicant or authorized users. '
+                         'Adjust the approvers or select another workflow.')
+        task.refresh_from_db()
+        self.assertEqual(task.state, 'approved')
+        self.assertFalse(ApprovalTask.objects.filter(node_instance__instance=instance, state='pending').exists())
+
+    def test_asset_owner_errors_identify_the_asset_and_fail_closed(self):
+        cases = [
+            ([], '资产“数据库”未配置负责人，请在资产编辑页面设置负责人。'),
+            (['invalid-id'], '资产“数据库”的负责人信息无效，请在资产编辑页面重新设置负责人。'),
+            ([str(self.outsider.pk)], '以下资产的负责人不可用（未启用、已过期、已删除或不属于当前组织）：数据库。请在资产编辑页面设置有效负责人。'),
+        ]
+        for owner_ids, expected in cases:
+            with self.subTest(owner_ids=owner_ids), override('zh'):
+                instance = self.start(context={'assets': [
+                    {'name': '正常资产', 'owner_ids': [str(self.alice.pk)]},
+                    {'name': '数据库', 'owner_ids': owner_ids},
+                ]}, approvers={'type': 'asset_owner'})
+                self.assertEqual(instance.state, 'error')
+                self.assertEqual(instance.events.get(type='workflow.error').data['detail'], expected)
+                self.assertFalse(ApprovalTask.objects.filter(node_instance__instance=instance).exists())
+
+    def test_asset_owner_errors_report_inactive_expired_and_deleted_owners(self):
+        for changes in ({'is_active': False}, {'date_expired': timezone.now() - timedelta(days=1)}, None):
+            with self.subTest(changes=changes), transaction.atomic(), override('zh'):
+                if changes is None:
+                    User.objects.filter(pk=self.alice.pk).delete()
+                else:
+                    User.objects.filter(pk=self.alice.pk).update(**changes)
+                instance = self.start(context={'assets': [
+                    {'name': '数据库', 'owner_ids': [str(self.alice.pk)]},
+                ]}, approvers={'type': 'asset_owner'})
+                self.assertEqual(instance.state, 'error')
+                self.assertIn('数据库', instance.events.get(type='workflow.error').data['detail'])
+                self.assertFalse(ApprovalTask.objects.filter(node_instance__instance=instance).exists())
+                transaction.set_rollback(True)
 
     def test_error_after_vote_preserves_vote_and_stops_progress(self):
         definition = approval_definition([self.alice], levels=2)
@@ -430,6 +528,164 @@ class WorkflowTests(TestCase):
         self.assertEqual(self.request(ApprovalTaskViewSet, 'approve', self.alice, task.pk).status_code, 200)
         self.assertEqual(self.request(ApprovalTaskViewSet, 'approve', self.alice, task.pk).status_code, 409)
 
+    def test_instance_details_identify_the_used_workflow_version_and_role_sources(self):
+        workflow = self.create_workflow(approvers={'type': 'role', 'value': [str(self.role.pk)]})
+        instance = self.start(workflow)
+        publish_workflow(workflow, approval_definition([], approvers={'type': 'org_admin'}), expected_version=1)
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['workflow_name'], workflow.name)
+        self.assertEqual(response.data['version_number'], 1)
+        self.assertEqual(response.data['approver_role_names'], {str(self.role.pk): self.role.name})
+        approval = next(node for node in response.data['nodes'] if node['type'] == 'approval')
+        self.assertEqual(approval['config']['approvers'], {'type': 'role', 'value': [str(self.role.pk)]})
+
+    def test_instance_details_translate_builtin_roles_and_support_non_role_sources(self):
+        admin = BuiltinRole.system_admin.get_role()
+        RoleBinding.objects_raw.bulk_create([
+            RoleBinding(user=self.alice, role=admin, scope='system'),
+        ])
+        workflow = self.create_workflow(approvers={'type': 'role', 'value': [str(admin.pk), str(self.role.pk)]})
+        instance = self.start(workflow)
+        with override('zh'):
+            response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['approver_role_names'], {
+            str(admin.pk): '系统管理员', str(self.role.pk): self.role.name,
+        })
+        instance = self.start()
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual(response.data['approver_role_names'], {})
+
+    def test_instance_preview_shows_remaining_levels_from_the_bound_version(self):
+        definition = approval_definition([self.alice], levels=3)
+        definition['nodes'][2]['config']['approvers'] = {'type': 'role', 'value': [str(self.role.pk)]}
+        workflow = self.create_workflow(definition)
+        instance = self.start(workflow)
+        publish_workflow(workflow, approval_definition([self.bob]), expected_version=1)
+        event_count = instance.events.count()
+        with patch('tickets.workflow.signals.workflow_event.send') as notify:
+            response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        notify.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['version_number'], 1)
+        self.assertEqual([(n['key'], n['state']) for n in response.data['upcoming_nodes']], [
+            ('approval_1', 'not_started'), ('approval_2', 'not_started'), ('end', 'not_started'),
+        ])
+        self.assertEqual(response.data['approver_role_names'], {str(self.role.pk): self.role.name})
+        self.assertEqual({user['id'] for user in response.data['upcoming_nodes'][0]['approvers']},
+                         {str(user.pk) for user in (self.alice, self.bob, self.carol)})
+        self.assertEqual(response.data['upcoming_nodes'][1]['approvers'], [
+            {'id': str(self.alice.pk), 'name': self.alice.name, 'username': self.alice.username},
+        ])
+        self.assertNotIn('approvers', response.data['upcoming_nodes'][2])
+        self.assertEqual(instance.events.count(), event_count)
+        self.assertEqual(instance.node_instances.count(), 2)
+        self.assertEqual(ApprovalTask.objects.filter(node_instance__instance=instance).count(), 1)
+        self.engine.approve(self.task(instance, self.alice), self.alice)
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual([n['key'] for n in response.data['upcoming_nodes']], ['approval_2', 'end'])
+        self.assertEqual([n['key'] for n in response.data['nodes']], ['start', 'approval_0', 'approval_1'])
+
+    def test_instance_preview_uses_existing_resolvers_and_saved_user_selections(self):
+        group = UserGroup.objects.create(name='Preview reviewers')
+        group.users.add(self.applicant, self.bob, self.outsider)
+        RoleBinding.objects_raw.create(
+            user=self.bob, role=BuiltinRole.org_admin.get_role(), org=self.org, scope='org',
+        )
+        sources = [
+            ({'type': 'user', 'value': [str(self.applicant.pk), str(self.bob.pk)]}, {self.bob.pk}),
+            ({'type': 'user_group', 'value': [str(group.pk)]}, {self.bob.pk}),
+            ({'type': 'role', 'value': [str(self.role.pk)]}, {self.alice.pk, self.bob.pk, self.carol.pk}),
+            ({'type': 'org_admin'}, {self.bob.pk}),
+            ({'type': 'asset_owner'}, {self.bob.pk}),
+            ({'type': 'user_selector', 'value': {
+                'type': 'attrs', 'attrs': [{'name': 'name', 'value': self.bob.name}],
+            }}, {self.bob.pk}),
+        ]
+        for source, expected in sources:
+            with self.subTest(source=source['type']):
+                definition = approval_definition([self.alice], levels=2)
+                definition['nodes'][2]['config']['approvers'] = source
+                instance = self.start(self.create_workflow(definition), {
+                    'assets': [{'id': str(uuid4()), 'name': 'Host', 'owner_ids': [str(self.bob.pk)]}],
+                })
+                if source['type'] == 'user_selector':
+                    User.objects.filter(pk=self.bob.pk).update(name='Changed after submission')
+                response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual({user['id'] for user in response.data['upcoming_nodes'][0]['approvers']},
+                                 {str(pk) for pk in expected})
+                if source['type'] == 'user_group':
+                    group.users.remove(self.bob)
+                    group.users.add(self.carol)
+                    response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+                    self.assertEqual({user['id'] for user in response.data['upcoming_nodes'][0]['approvers']},
+                                     {str(self.carol.pk)})
+                self.assertEqual(instance.node_instances.count(), 2)
+                self.assertEqual(ApprovalTask.objects.filter(node_instance__instance=instance).count(), 1)
+
+    def test_unavailable_preview_approvers_do_not_break_details_or_relax_runtime_validation(self):
+        User.objects.filter(pk=self.bob.pk).update(is_active=False)
+        User.objects.filter(pk=self.carol.pk).update(date_expired=timezone.now() - timedelta(days=1))
+        for user_id in (self.bob.pk, self.carol.pk, self.outsider.pk, self.applicant.pk, uuid4()):
+            with self.subTest(user_id=user_id):
+                definition = approval_definition([self.alice], levels=2)
+                definition['nodes'][2]['config']['approvers']['value'] = [str(user_id)]
+                instance = self.start(self.create_workflow(definition))
+                response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data['upcoming_nodes'][0]['approvers'], [])
+                self.assertEqual(response.data['state'], 'running')
+                self.assertEqual(instance.node_instances.count(), 2)
+                self.assertEqual(self.engine.approve(self.task(instance, self.alice), self.alice).state, 'error')
+
+    def test_instance_preview_distinguishes_undecided_branches_and_shared_successors(self):
+        definition = approval_definition([self.alice], levels=4)
+        definition['nodes'].insert(2, {'id': 'condition', 'type': 'condition', 'config': {
+            'field': 'asset.labels.env', 'operator': 'eq', 'value': 'prod',
+        }})
+        definition['edges'] = [
+            ['start', 'approval_0'], ['approval_0', 'condition'],
+            ['condition:true', 'approval_1'], ['condition:false', 'approval_2'],
+            ['approval_1', 'approval_3'], ['approval_2', 'approval_3'], ['approval_3', 'end'],
+        ]
+        instance = self.start(self.create_workflow(definition), {'assets': [{'labels': {'env': 'prod'}}]})
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual({n['key']: n['state'] for n in response.data['upcoming_nodes']}, {
+            'condition': 'not_started', 'approval_1': 'branch_pending', 'approval_2': 'branch_pending',
+            'approval_3': 'not_started', 'end': 'not_started',
+        })
+        self.assertFalse(instance.events.filter(type='condition.evaluated').exists())
+        self.assertTrue(all(node['approvers'] for node in response.data['upcoming_nodes']
+                            if node['type'] == 'approval'))
+        self.engine.approve(self.task(instance, self.alice), self.alice)
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual({n['key']: n['state'] for n in response.data['upcoming_nodes']}, {
+            'approval_2': 'skipped', 'approval_3': 'not_started', 'end': 'not_started',
+        })
+        self.assertEqual(instance.node_instances.filter(node__key='approval_2').count(), 0)
+        self.assertNotIn('approvers', response.data['upcoming_nodes'][0])
+
+    def test_instance_preview_stops_after_rejection_without_changing_skipped_records(self):
+        instance = self.start(self.create_workflow(approval_definition([self.alice], levels=2)))
+        self.engine.reject(self.task(instance, self.alice), self.alice)
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual(response.data['upcoming_nodes'], [])
+        self.assertEqual({n['key'] for n in response.data['nodes'] if n['state'] == 'skipped'}, {'approval_1', 'end'})
+
+    def test_instance_preview_keeps_history_when_the_graph_is_restarted(self):
+        instance = self.start(self.create_workflow(approval_definition([self.alice], levels=2)))
+        self.engine.approve(self.task(instance, self.alice), self.alice)
+        self.engine._close_pending(instance)
+        instance.node_instances.filter(state='running').update(state='cancelled', date_finished=timezone.now())
+        self.engine._execute(instance, instance.version.nodes.get(type='start'))
+        response = self.request(WorkflowInstanceViewSet, 'retrieve', self.applicant, instance.pk, method='get')
+        self.assertEqual([n['key'] for n in response.data['nodes']], [
+            'start', 'approval_0', 'approval_1', 'start', 'approval_0',
+        ])
+        self.assertEqual([n['key'] for n in response.data['upcoming_nodes']], ['approval_1', 'end'])
+
     def test_empty_cc_nodes_publish_and_advance_without_recipients_or_notifications(self):
         from tickets.workflow.business import deliver_event
 
@@ -460,7 +716,8 @@ class WorkflowTests(TestCase):
         self.assertEqual(self.engine.approve(self.task(instance, self.alice), self.alice).state, 'approved')
         self.assertFalse(instance.ticket.cc_users.exists())
         self.assertEqual(list(instance.events.filter(type='cc.added').values_list('data', flat=True)),
-                         [{'recipients': []}, {'recipients': []}])
+                         [{'recipients': [], 'added_recipients': []},
+                          {'recipients': [], 'added_recipients': []}])
 
     def test_configured_cc_recipients_must_still_be_active_organization_members(self):
         definition = approval_definition([self.alice])
@@ -485,13 +742,84 @@ class WorkflowTests(TestCase):
             data['expected_version'] = 1
             self.assertEqual(self.request(WorkflowViewSet, 'publish', self.alice, workflow.pk, data).status_code, 201)
 
+    def test_login_publication_rejects_org_admin_without_restricting_other_global_flows(self):
+        definition = approval_definition([], approvers={'type': 'org_admin'})
+        with tmp_to_root_org():
+            workflow = Workflow.objects.create(name='Global login', type='login_confirm', org_id=Organization.ROOT_ID)
+            with override('en'), patch.object(User, 'has_perms', return_value=True):
+                response = self.request(WorkflowViewSet, 'publish', self.alice, workflow.pk, {
+                    'expected_version': 0, 'definition': definition,
+                })
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('cannot use organization administrators', str(response.data))
+            self.assertFalse(workflow.versions.exists())
+            workflow.refresh_from_db()
+            self.assertIsNone(workflow.active_version_id)
+            other = Workflow.objects.create(name='Global assets', type='apply_asset', org_id=Organization.ROOT_ID)
+            publish_workflow(other, definition)
+            self.assertEqual(other.versions.count(), 1)
+
+    def test_login_publication_rejects_asset_owners_without_restricting_asset_flows(self):
+        definition = approval_definition([], approvers={'type': 'asset_owner'})
+        with tmp_to_root_org(), override('en'), patch.object(User, 'has_perms', return_value=True):
+            workflow = Workflow.objects.create(name='Login with asset owner', type='login_confirm',
+                                               org_id=Organization.ROOT_ID)
+            response = self.request(WorkflowViewSet, 'publish', self.alice, workflow.pk, {
+                'expected_version': 0, 'definition': definition,
+            })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('cannot use asset owners', str(response.data))
+        self.assertFalse(workflow.versions.exists())
+        workflow.refresh_from_db()
+        self.assertIsNone(workflow.active_version_id)
+        for ticket_type in ('apply_asset', 'login_asset_confirm'):
+            with self.subTest(ticket_type=ticket_type):
+                other = Workflow.objects.create(name=ticket_type, type=ticket_type)
+                publish_workflow(other, definition)
+                self.assertEqual(other.versions.count(), 1)
+
+    def test_publish_rejects_impossible_quorum_without_creating_version(self):
+        workflow = self.create_workflow()
+        original_version = workflow.active_version_id
+        for users in ([self.alice], [self.alice, self.alice]):
+            data = {'expected_version': 1, 'definition': approval_definition(users, strategy='quorum', required=2)}
+            with self.subTest(users=users), override('en'), patch.object(User, 'has_perms', return_value=True):
+                response = self.request(WorkflowViewSet, 'publish', self.alice, workflow.pk, data)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {
+                    'definition': ['Select at least 2 approvers; currently 1 selected.'],
+                })
+        workflow.refresh_from_db()
+        self.assertEqual(workflow.active_version_id, original_version)
+        self.assertEqual(workflow.versions.count(), 1)
+
+    def test_publish_unknown_condition_field_reports_full_path_without_creating_version(self):
+        workflow = self.create_workflow()
+        original_version = workflow.active_version_id
+        for language, message in [('zh', '未知的流程上下文字段：{field}。'),
+                                  ('zh-hant', '未知的流程上下文字段：{field}。'),
+                                  ('en', 'Unknown workflow context field: {field}.')]:
+            for field, nested in [('qa477_missing_field', False), ('qa477_missing_field.value', True)]:
+                definition = conditional_definition([self.alice])
+                condition = {'field': field, 'operator': 'eq', 'value': 'test'}
+                definition['nodes'][1]['config'] = {'and': [condition]} if nested else condition
+                data = {'expected_version': 1, 'definition': definition}
+                with self.subTest(language=language, field=field), override(language), \
+                        patch.object(User, 'has_perms', return_value=True):
+                    response = self.request(WorkflowViewSet, 'publish', self.alice, workflow.pk, data)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.data, {'definition': [message.format(field=field)]})
+        workflow.refresh_from_db()
+        self.assertEqual(workflow.active_version_id, original_version)
+        self.assertEqual(workflow.versions.count(), 1)
+
     def test_organization_workflow_permissions_do_not_expand_legacy_ticket_access(self):
         permissions = set(Permission.get_permissions('org').filter(
             content_type__app_label='tickets',
         ).values_list('codename', flat=True))
         self.assertEqual(permissions, {
-            'add_workflow', 'change_workflow', 'view_workflow', 'view_workflowinstance',
-            'apply_asset_for_others',
+            'add_workflow', 'change_workflow', 'delete_workflow', 'view_workflow', 'view_workflowinstance',
+            'apply_assetforothers',
         })
 
     def test_asset_owner_api_validation_and_snapshot_survive_owner_change(self):
@@ -526,7 +854,7 @@ class WorkflowTests(TestCase):
         self.assertIsNone(event.actor_id)
         self.assertEqual(event.actor_snapshot['username'], 'workflow-alice')
 
-    def test_legacy_import_is_previewable_idempotent_and_disabled(self):
+    def test_legacy_import_is_previewable_idempotent_and_enabled(self):
         flow = TicketFlow.objects.create(name='Legacy test flow', type='general')
         rule = ApprovalRule.objects.create(users={'type': 'ids', 'ids': [str(self.alice.pk)]})
         flow.rules.add(rule)
@@ -537,9 +865,9 @@ class WorkflowTests(TestCase):
         for _ in range(2):
             call_command('migrate_ticket_workflows', flow_id=str(flow.pk), apply=True, stdout=StringIO())
         workflow = Workflow.objects.get(legacy_flow_id=flow.pk)
-        self.assertFalse(workflow.enabled)
+        self.assertTrue(workflow.enabled)
         self.assertEqual(workflow.versions.count(), 1)
-        self.assertTrue(workflow.migration_notes['requires_review'])
+        self.assertFalse(workflow.migration_notes['requires_review'])
         self.assertTrue(TicketFlow.objects.filter(pk=flow.pk).exists())
 
 

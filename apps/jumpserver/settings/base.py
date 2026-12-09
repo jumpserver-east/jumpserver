@@ -177,7 +177,7 @@ MIDDLEWARE = [
     'jumpserver.middleware.StartMiddleware',
     *PRE_CUSTOM_MIDDLEWARES,
     'django.middleware.security.SecurityMiddleware',
-    'django.contrib.sessions.middleware.SessionMiddleware',
+    'common.sessions.middleware.SessionMiddleware',
     'django.middleware.locale.LocaleMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -192,10 +192,12 @@ MIDDLEWARE = [
     'jumpserver.middleware.RefererCheckMiddleware',
     'jumpserver.middleware.SQLCountMiddleware',
     'orgs.middleware.OrgMiddleware',
+    'accounts.middleware.ApplicationAuditMiddleware',
     'authentication.backends.oidc.middleware.OIDCRefreshIDTokenMiddleware',
     'authentication.backends.cas.middleware.CASMiddleware',
     'authentication.middleware.MFAMiddleware',
     'authentication.middleware.ThirdPartyLoginMiddleware',
+    'authentication.middleware.WebSessionLockMiddleware',
     'authentication.middleware.SessionCookieMiddleware',
     'authentication.client_session_middleware.ClientLoginSessionExpiryMiddleware',
     'simple_history.middleware.HistoryRequestMiddleware',
@@ -258,7 +260,8 @@ CSRF_COOKIE_NAME = '{}csrftoken'.format(SESSION_COOKIE_NAME_PREFIX)
 SESSION_COOKIE_NAME = '{}sessionid'.format(SESSION_COOKIE_NAME_PREFIX)
 
 SESSION_COOKIE_AGE = CONFIG.SESSION_COOKIE_AGE
-SESSION_SAVE_EVERY_REQUEST = CONFIG.SESSION_SAVE_EVERY_REQUEST
+SESSION_SAVE_EVERY_REQUEST = False
+SESSION_RENEW_ON_REQUEST = CONFIG.convert_type('SESSION_RENEW_ON_REQUEST', CONFIG.SESSION_RENEW_ON_REQUEST)
 SESSION_EXPIRE_AT_BROWSER_CLOSE = CONFIG.SESSION_EXPIRE_AT_BROWSER_CLOSE
 VIEW_ASSET_ONLINE_SESSION_INFO = CONFIG.VIEW_ASSET_ONLINE_SESSION_INFO
 SESSION_ENGINE = "common.sessions.{}".format(CONFIG.SESSION_ENGINE)
@@ -271,6 +274,10 @@ DB_OPTIONS = {}
 DB_ENGINE = CONFIG.DB_ENGINE.lower()
 if DB_ENGINE == 'vastbase':
     DB_BACKEND = 'django_vastbase_backend'
+elif DB_ENGINE == 'mysql' and CONFIG.DB_MYSQL57_COMPAT:
+    DB_BACKEND = 'jumpserver.db.backends.mysql57'
+elif DB_ENGINE == 'mysql':
+    DB_BACKEND = 'jumpserver.db.backends.mysql'
 else:
     DB_BACKEND = f'django.db.backends.{DB_ENGINE}'
 DATABASES = {
@@ -378,6 +385,7 @@ EMAIL_USE_SSL = CONFIG.EMAIL_USE_SSL
 EMAIL_USE_TLS = CONFIG.EMAIL_USE_TLS
 EMAIL_CERT_VERIFY_MODE = CONFIG.EMAIL_CERT_VERIFY_MODE
 EMAIL_CACERT_CONTENT = CONFIG.EMAIL_CACERT_CONTENT
+EMAIL_CACERT_FILENAME = CONFIG.EMAIL_CACERT_FILENAME
 
 # Custom User Auth model
 AUTH_USER_MODEL = 'users.User'
@@ -474,8 +482,7 @@ REDIS_CACHE_DEFAULT = {
 REDIS_CACHE_SESSION = dict(REDIS_CACHE_DEFAULT)
 REDIS_CACHE_SESSION['LOCATION'] = REDIS_LOCATION_NO_DB.format(CONFIG.REDIS_DB_SESSION)
 
-# Subscriptions and blocking locks share the cache database, but need a
-# separate pool without a read timeout so normal idle waits remain valid.
+# Blocking locks need a separate pool without a read timeout so idle waits remain valid.
 REDIS_CACHE_BLOCKING = deepcopy(REDIS_CACHE_DEFAULT)
 REDIS_CACHE_BLOCKING['OPTIONS'].pop('SOCKET_TIMEOUT')
 REDIS_CACHE_BLOCKING['OPTIONS']['CONNECTION_FACTORY'] = (
@@ -484,10 +491,26 @@ REDIS_CACHE_BLOCKING['OPTIONS']['CONNECTION_FACTORY'] = (
     else 'common.redis.BlockingConnectionFactory'
 )
 
+# Keep subscription timeouts independent of cache and blocking lock settings.
+REDIS_CACHE_PUBSUB = deepcopy(REDIS_CACHE_DEFAULT)
+pubsub_options = REDIS_CACHE_PUBSUB['OPTIONS']
+pubsub_options.update({
+    'SOCKET_TIMEOUT': 5.0,
+    'SOCKET_CONNECT_TIMEOUT': 5.0,
+    'CONNECTION_FACTORY': 'common.redis.PubSubConnectionFactory',
+})
+if REDIS_SENTINEL_SERVICE_NAME and REDIS_SENTINELS:
+    pubsub_options['CONNECTION_FACTORY'] = 'common.redis.PubSubSentinelConnectionFactory'
+    pubsub_options['SENTINEL_KWARGS'].update({
+        'socket_timeout': REDIS_SENTINEL_SOCKET_TIMEOUT or pubsub_options['SOCKET_TIMEOUT'],
+        'socket_connect_timeout': pubsub_options['SOCKET_CONNECT_TIMEOUT'],
+    })
+
 CACHES = {
     'default': REDIS_CACHE_DEFAULT,
     'session': REDIS_CACHE_SESSION,
     'blocking': REDIS_CACHE_BLOCKING,
+    'pubsub': REDIS_CACHE_PUBSUB,
 }
 SESSION_CACHE_ALIAS = "session"
 

@@ -1,14 +1,26 @@
 # -*- coding: utf-8 -*-
 
-from django.utils.translation import gettext_lazy as _
-from rest_framework import generics
-from rest_framework.views import Response
+from functools import cached_property
 
+from django.conf import settings
+from django.db import transaction
+from django.utils.decorators import method_decorator
+from django.utils.translation import gettext_lazy as _
+from drf_spectacular.utils import extend_schema
+from rest_framework import generics
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from common.exceptions import JMSException
+from common.serializers import EmptySerializer
 from common.utils import get_logger
+from rbac.permissions import RBACPermission
 from users.models import User
-from ..const import ImportStatus
+from .certificate import CertificatePreviewAPI
+from ..ldap_settings import LDAP_TLS_FILES, ldap_settings_lock
+from ..ldap_tls import LDAPTLSUtil
 from ..models import Setting
-from ..serializers import LDAPUserSerializer
+from ..serializers import LDAPCertificateClearSerializer, LDAPUserQuerySerializer, LDAPUserSerializer
 from ..utils import (
     LDAPServerUtil, LDAPCacheUtil,
     LDAP_USE_CACHE_FLAGS
@@ -17,6 +29,47 @@ from ..utils import (
 logger = get_logger(__file__)
 
 
+class LDAPCertificatePreviewAPI(CertificatePreviewAPI):
+    rbac_perms = {'POST': 'settings.change_auth'}
+
+
+@method_decorator(transaction.non_atomic_requests, name='dispatch')
+class LDAPCertificateClearAPI(APIView):
+    category = 'ldap'
+    serializer_class = LDAPCertificateClearSerializer
+    permission_classes = (RBACPermission,)
+    rbac_perms = {'POST': 'settings.change_auth'}
+
+    def post(self, request):
+        serializer = self.serializer_class(data=request.data, context={'category': self.category})
+        serializer.is_valid(raise_exception=True)
+        field = serializer.validated_data['field']
+        with ldap_settings_lock(self.category), transaction.atomic():
+            Setting.update_or_create(name=field, value='', encrypted=True, category=self.category)
+            tls = LDAPTLSUtil(self.category)
+            tls.remove_cert_file(LDAP_TLS_FILES[self.category][field])
+            tls.refresh_global_options()
+        return Response({'cleared': True})
+
+
+@method_decorator(transaction.non_atomic_requests, name='dispatch')
+class LDAPPasswordClearAPI(APIView):
+    category = 'ldap'
+    serializer_class = EmptySerializer
+    permission_classes = (RBACPermission,)
+    rbac_perms = {'POST': 'settings.change_auth'}
+
+    def post(self, request):
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        field = f'AUTH_{self.category.upper()}_BIND_PASSWORD'
+        with ldap_settings_lock(self.category), transaction.atomic():
+            # Deleting the row would reactivate credentials supplied by config.
+            Setting.update_or_create(name=field, value='', encrypted=True, category=self.category)
+        return Response({f'{field}_CONFIGURED': False})
+
+
+@extend_schema(parameters=[LDAPUserQuerySerializer])
 class LDAPUserListApi(generics.ListAPIView):
     serializer_class = LDAPUserSerializer
     perm_model = Setting
@@ -24,35 +77,42 @@ class LDAPUserListApi(generics.ListAPIView):
         'list': 'settings.change_auth'
     }
 
-    def get_queryset_from_cache(self):
-        search_value = self.request.query_params.get('search')
-        category = self.request.query_params.get('category')
-        users = LDAPCacheUtil(category=category).search(search_value=search_value)
-        return users
-
-    def get_queryset_from_server(self):
-        search_value = self.request.query_params.get('search')
-        category = self.request.query_params.get('category')
-        users = LDAPServerUtil(category=category).search(search_value=search_value)
-        return users
+    @cached_property
+    def user_query(self):
+        # Keep explicit empty values from being treated as omitted HTML fields.
+        query = LDAPUserQuerySerializer(data=self.request.query_params.dict())
+        query.is_valid(raise_exception=True)
+        return query.validated_data
 
     def get_queryset(self):
         if hasattr(self, 'swagger_fake_view'):
             return User.objects.none()
-        cache_police = self.request.query_params.get('cache_police', True)
-        if cache_police in LDAP_USE_CACHE_FLAGS:
-            users = self.get_queryset_from_cache()
-        else:
-            users = self.get_queryset_from_server()
-        return users
 
-    @staticmethod
-    def processing_queryset(queryset):
-        db_username_list = User.objects.all().values_list('username', flat=True)
-        for q in queryset:
-            q['id'] = q['username']
-            q['existing'] = q['username'] in db_username_list
-        return queryset
+        category = self.user_query['category']
+        server_uri = getattr(settings, f'AUTH_{category.upper()}_SERVER_URI')
+        if not (server_uri or '').strip():
+            raise JMSException(
+                code='ldap_not_configured',
+                detail=_('LDAP server is not configured. Please configure it in Authentication settings.'),
+            )
+
+        cache_police = self.request.query_params.get('cache_police', True)
+        util_class = LDAPCacheUtil if cache_police in LDAP_USE_CACHE_FLAGS else LDAPServerUtil
+        try:
+            users = util_class(category=category).search(search_value=self.request.query_params.get('search'))
+        except Exception as exc:
+            logger.exception('Failed to query %s users', category)
+            raise JMSException(
+                code='ldap_query_failed',
+                detail=_('Unable to load LDAP users. Please try again later or contact the administrator.'),
+            ) from exc
+
+        if users is None:
+            raise JMSException(
+                code='ldap_users_not_synchronized',
+                detail=_('Users are not synchronized, please click the user synchronization button'),
+            )
+        return users
 
     def sort_queryset(self, queryset):
         order_by = self.request.query_params.get('order')
@@ -67,27 +127,15 @@ class LDAPUserListApi(generics.ListAPIView):
         return queryset
 
     def filter_queryset(self, queryset):
-        if queryset is None:
+        if not queryset:
             return queryset
-        queryset = self.processing_queryset(queryset)
-        queryset = self.sort_queryset(queryset)
-        return queryset
-
-    def list(self, request, *args, **kwargs):
-        cache_police = self.request.query_params.get('cache_police', True)
-        # 不是用缓存
-        if cache_police not in LDAP_USE_CACHE_FLAGS:
-            return super().list(request, *args, **kwargs)
-
-        try:
-            queryset = self.get_queryset()
-        except Exception as e:
-            data = {'error': str(e)}
-            return Response(data=data, status=400)
-
-        # 缓存有数据
-        if queryset is not None:
-            return super().list(request, *args, **kwargs)
-        else:
-            data = {'msg': _('Users are not synchronized, please click the user synchronization button')}
-            return Response(data=data, status=400)
+        existing = self.user_query.get('existing')
+        # Index usernames once instead of scanning the whole list for each LDAP entry.
+        usernames = set(User.objects.all().values_list('username', flat=True))
+        results = []
+        for user in queryset:
+            username = user['username']
+            found = username in usernames
+            if existing is None or found == existing:
+                results.append({**user, 'id': username, 'existing': found})
+        return self.sort_queryset(results)

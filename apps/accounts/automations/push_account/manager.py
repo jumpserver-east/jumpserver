@@ -4,6 +4,7 @@ from accounts.const import (
     AutomationTypes,
 )
 from common.utils import get_logger
+from ops.ansible.inventory import JMSInventory
 from ..base.manager import BaseChangeSecretPushManager
 from ...models import PushSecretRecord
 
@@ -21,15 +22,24 @@ class PushAccountManager(BaseChangeSecretPushManager):
     def method_type(cls):
         return AutomationTypes.push_account
 
-    def should_update_account_on_success(self, result):
-        if not self.execution.snapshot.get('create_only'):
-            return True
-        tasks = (result or {}).get('ok', result or {})
-        existing = any(
-            task.get('res', {}).get('ansible_facts', {}).get('jms_account_existing') is True
-            for task in tasks.values()
-        )
-        return not existing
+    def get_inventory_account_selector(self):
+        if not self.execution.snapshot.get('accounts_just_created'):
+            return super().get_inventory_account_selector()
+
+        new_account_ids = set(map(str, self.account_ids))
+
+        def select_account(asset):
+            accounts = JMSInventory.sorted_accounts(asset.all_accounts.filter(is_active=True))
+            for account in accounts:
+                if str(account.id) in new_account_ids:
+                    continue
+                if asset.platform.su_enabled and str(account.su_from_id) in new_account_ids:
+                    continue
+                return account
+            # A newly registered credential can already exist on the asset.
+            return accounts[0] if accounts else None
+
+        return select_account
 
     def get_secret(self, account):
         secret = account.secret
@@ -38,12 +48,6 @@ class PushAccountManager(BaseChangeSecretPushManager):
         return secret
 
     def gen_account_inventory(self, account, asset, h, path_dir):
-        create_only = self.execution.snapshot.get('create_only', False)
-        if create_only and asset.platform.automation.push_account_method not in {
-            'push_account_posix', 'push_account_aix', 'push_account_windows', 'push_account_local_windows',
-        }:
-            raise ValueError(_('This push method does not support create-only mode'))
-        h['jms_create_only'] = bool(create_only)
         secret = self.get_secret(account)
         secret_type = account.secret_type
         if not secret:
@@ -75,24 +79,6 @@ class PushAccountManager(BaseChangeSecretPushManager):
             comment=f'{account.username}@{asset.address}'
         )
         return record
-
-    def print_summary(self):
-        records = {
-            str(record.id): record
-            for record in self.name_record_mapper.values()
-        }.values()
-        success, failed, unverified = self.get_record_result_counts(records)
-        # Inventory preparation can reject an account before a push record is
-        # created. Include those failures in the final summary while avoiding
-        # double-counting record failures already tracked by fail_accounts.
-        failed = max(failed, self.summary.get('fail_accounts', 0))
-        self.print_result_summary(
-            success,
-            failed,
-            unverified,
-            total=success + failed + unverified,
-            include_unverified=True,
-        )
 
     def get_report_template(self):
         return "accounts/push_account_report.html"

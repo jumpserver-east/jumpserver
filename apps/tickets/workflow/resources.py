@@ -64,7 +64,11 @@ def resource_availability(plugin, request, org_id, data=None):
         from accounts.const import SecretType
         accounts = accounts.filter(is_active=True, secret_type=SecretType.PASSWORD)
     empty = not assets.exists() or (bool(ids or nodes) and not accounts.exists())
-    return {'description_allowed': empty, 'has_assets': assets.exists()}
+    result = {'description_allowed': empty, 'has_assets': assets.exists()}
+    if plugin.type == 'apply_asset':
+        from tickets.plugins.apply_asset.resources import protocol_options
+        result.update(protocol_options(selected.values_list('pk', flat=True)))
+    return result
 
 
 def validate_description(plugin, attrs, context):
@@ -98,7 +102,7 @@ def check_adjustment(instance, task, user):
             or str(user.pk) in excluded_approver_ids(task.node_instance.node.config, instance.context, instance.applicant_id)):
         raise PermissionDenied()
     with tmp_to_org(instance.org_id):
-        if not {'assets.view_asset', 'accounts.view_account'}.issubset(user.get_all_permissions()):
+        if not {'assets.view_asset', 'accounts.view_account'}.issubset(user.perms):
             raise PermissionDenied(gettext('Adjusting resources requires asset and account query permissions in this organization.'))
     return plugin
 
@@ -152,6 +156,8 @@ def adjust_resources(engine, instance, task, user, data, reason, revision):
         ticket.request_data = {**before, **json.loads(JSONRenderer().render(serializer.validated_data))}
         context = build_context(ticket)
         context['applicant'] = instance.context['applicant']
+        if 'approver_selections' in instance.context:
+            context['approver_selections'] = instance.context['approver_selections']
         context['resource_revision'] = instance.context.get('resource_revision', 0) + 1
         plugin.validate_submission(ticket, context)
         # An owner task only covers the assets and owners for which it was assigned.
@@ -194,7 +200,7 @@ def resource_options(instance, task, user, params):
             return list(assets.filter(Q(name__icontains=search) | Q(address__icontains=search))
                         .order_by('name', 'id').values('id', 'name', 'address')[:100])
         if resource == 'node' and plugin.type == 'apply_asset':
-            if 'assets.view_node' not in user.get_all_permissions():
+            if 'assets.view_node' not in user.perms:
                 raise PermissionDenied()
             return list(Node.objects.filter(org_id=instance.org_id, full_value__icontains=search)
                         .order_by('full_value').values('id', 'full_value')[:100])

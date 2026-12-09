@@ -1,30 +1,36 @@
 from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
+from uuid import uuid4
 
 from django.conf import settings
 from django.core import signing
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
+from django.db import transaction
 from django.utils.crypto import constant_time_compare
 from django.utils import timezone
-from django.utils.translation import gettext_lazy as _
+from django.utils.translation import gettext, gettext_lazy as _
 from oauth2_provider.models import (
     get_access_token_model, get_application_model, get_grant_model, get_refresh_token_model,
 )
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 
+from common.utils import get_log_keep_day
+from common.utils.connection import get_redis_client
 from common.utils.lock import DistributedLock
 from authentication.models.client_login_session import ClientLoginSession
 
 
 POLICY_FIELDS = (
     'SECURITY_CLIENT_REAUTH_ON_EXIT',
-    'SECURITY_CLIENT_MAX_IDLE_TIME',
+    'SECURITY_CLIENT_IDLE_LOCK_TIME',
     'SECURITY_CLIENT_MAX_SESSION_TIME',
 )
 CLIENT_ACCESS_TOKEN_EXPIRE_SECONDS = 60 * 60
 CLIENT_SESSION_RECEIPT_SALT = 'authentication.client-login-session-receipt'
+CLIENT_LOGIN_POLICY_CACHE_KEY = 'client-login-policy:v1'
+CLIENT_LOCK_VERSION_TTL = 24 * 60 * 60
 
 
 class ClientSessionExpired(AuthenticationFailed):
@@ -38,21 +44,35 @@ class ClientSessionExpired(AuthenticationFailed):
         self.client_login_session = client_login_session_data(session) if session else None
 
 
-def client_login_session_data(session, *, policy=None):
+class ClientSessionLocked(PermissionDenied):
+    default_code = 'client_locked'
+    default_detail = _('Client is locked. Unlock it on the main page.')
+
+    def __init__(self, session):
+        super().__init__()
+        # Keep boolean session metadata intact instead of converting it to ErrorDetail strings.
+        self.detail = {'code': self.default_code, 'detail': self.default_detail,
+                       'client_login_session': client_login_session_data(session)}
+
+
+def client_session_deadline(session):
+    # A shortened lifetime already in the past gets a bounded operation grace.
+    if session.policy_expires_at is not None:
+        return session.policy_expires_at, 'policy_changed'
+    return session.expires_at, 'absolute_timeout' if session.expires_at else None
+
+
+def client_login_session_data(session):
     """Serialize the already validated session without another policy/session query."""
-    policy = policy if policy is not None else session.client_login_policy
-    idle_expires_at = (session.last_activity_at + timedelta(minutes=policy['max_idle_time'])
-                       if policy['max_idle_time'] else None)
-    if session.revoked_at is not None and session.revoke_reason == 'idle_timeout':
-        # The original idle policy is not stored. Only this validation can prove
-        # its deadline; historical revocations must not borrow a newer setting.
-        idle_expires_at = getattr(session, 'client_login_idle_expires_at', None)
+    deadline, reason = client_session_deadline(session)
     return {
         'authenticated_at': session.authenticated_at.isoformat(),
         'expires_at': session.expires_at.isoformat() if session.expires_at else None,
-        'last_activity_at': session.last_activity_at.isoformat(),
-        'idle_expires_at': idle_expires_at.isoformat() if idle_expires_at else None,
+        'policy_expires_at': session.policy_expires_at.isoformat() if session.policy_expires_at else None,
+        'effective_expires_at': deadline.isoformat() if deadline else None,
+        'expiry_reason': reason,
         'server_time': timezone.now().isoformat(),
+        'locked': session.is_locked,
     }
 
 
@@ -91,20 +111,27 @@ def expired_session_from_receipt(receipt, credential, token_type, *, client_id=N
     return None
 
 
-def client_login_policy():
-    # Settings broadcasts update worker memory asynchronously. Read the three
-    # authoritative values here so policy changes never have a stale-worker gap.
+def client_login_policy(*, use_cache=True):
     from settings.models import Setting
 
+    if use_cache:
+        policy = cache.get(CLIENT_LOGIN_POLICY_CACHE_KEY)
+        if policy is not None:
+            return policy
     values = {name: getattr(settings, name, False if index == 0 else 0)
               for index, name in enumerate(POLICY_FIELDS)}
     for item in Setting.objects.filter(name__in=POLICY_FIELDS):
         values[item.name] = item.cleaned_value
-    return {
+    policy = {
         'reauth_on_exit': bool(values[POLICY_FIELDS[0]]),
-        'max_idle_time': int(values[POLICY_FIELDS[1]] or 0),
+        'idle_lock_time': int(values[POLICY_FIELDS[1]] or 0),
         'max_session_time': int(values[POLICY_FIELDS[2]] or 0),
     }
+    if use_cache:
+        # Settings saves invalidate this shared cache on commit. The short TTL
+        # also bounds staleness after a missed invalidation; deadlines live in DB.
+        cache.set(CLIENT_LOGIN_POLICY_CACHE_KEY, policy, timeout=60)
+    return policy
 
 
 def client_policy_enabled(policy=None):
@@ -123,6 +150,25 @@ def client_applications():
         name=settings.OAUTH2_PROVIDER_JUMPSERVER_CLIENT_NAME, client_type=Application.CLIENT_PUBLIC,
         authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
     )
+
+
+def online_device_client_sessions():
+    from django.db.models import Exists, OuterRef, Q
+    from django.db.models.functions import Coalesce
+
+    now = timezone.now()
+    live_refresh = get_refresh_token_model().objects.filter(
+        application_id=OuterRef('application_id'), token_family=OuterRef('token_family'),
+        revoked__isnull=True, access_token__isnull=False,
+    )
+    return ClientLoginSession.objects.filter(
+        application__in=client_applications(), revoked_at__isnull=True,
+    ).annotate(
+        date_expired=Coalesce('policy_expires_at', 'expires_at'),
+        has_live_refresh=Exists(live_refresh),
+        # Last-use writes are batched; allow time for both the write and the client's next sync.
+        is_active=Exists(live_refresh.filter(access_token__updated__gte=now - timedelta(minutes=3))),
+    ).filter(has_live_refresh=True).filter(Q(date_expired__isnull=True) | Q(date_expired__gt=now))
 
 
 def is_client_application(application):
@@ -169,11 +215,10 @@ def _session_is_valid(session, policy, now, *, mutate=False):
     ).exists()
     if not session.user.is_valid or not live_refresh:
         reason = 'security_revoke'
-    elif session.expires_at and now >= session.expires_at:
-        reason = 'absolute_timeout'
-    elif policy['max_idle_time'] and now >= session.last_activity_at + timedelta(minutes=policy['max_idle_time']):
-        reason = 'idle_timeout'
-        session.client_login_idle_expires_at = session.last_activity_at + timedelta(minutes=policy['max_idle_time'])
+    else:
+        deadline, expiry_reason = client_session_deadline(session)
+        if deadline and now >= deadline:
+            reason = expiry_reason
     session.client_login_reason = reason
     if reason:
         if mutate:
@@ -193,17 +238,18 @@ def _session_operation(mutate):
         yield
 
 
-def validate_session(session_id, *, user_id=None, mutate=False):
+def validate_session(session_id, *, mutate=False, allow_locked=True):
     with _session_operation(mutate):
         queryset = ClientLoginSession.objects.select_related('user')
         if mutate:
             queryset = queryset.select_for_update()
         session = queryset.filter(pk=session_id).first()
-        return bool(session and (user_id is None or session.user_id == user_id)
-                    and _session_is_valid(session, client_login_policy(), timezone.now(), mutate=mutate))
+        return bool(session and (allow_locked or not session.is_locked) and _session_is_valid(
+            session, client_login_policy(), timezone.now(), mutate=mutate,
+        ))
 
 
-def _validate_family(application, user_id, family, *, touch=False, mutate=False):
+def _validate_family(application, user_id, family, *, mutate=False):
     policy = client_login_policy()
     queryset = ClientLoginSession.objects.select_related('user')
     if mutate:
@@ -215,29 +261,47 @@ def _validate_family(application, user_id, family, *, touch=False, mutate=False)
         # Every desktop authorization needs its own server-owned login record.
         return None, False
     valid = _session_is_valid(session, policy, timezone.now(), mutate=mutate)
-    if valid and touch:
-        # No client timestamp and no backdating. Validate BEFORE touching idle time.
-        now = timezone.now()
-        if now > session.last_activity_at:
-            session.last_activity_at = now
-            session.save(update_fields=('last_activity_at',))
     return session, valid
 
 
-def validate_access_token(token, *, touch=False, mutate=False):
+def validate_access_token(token, *, mutate=False):
     if not is_client_application(getattr(token, 'application', None)):
         return None
-    mutate = mutate or touch
     with _session_operation(mutate):
         refresh = get_refresh_token_model().objects.filter(access_token_id=token.pk).first()
         session, valid = _validate_family(
-            token.application, token.user_id, refresh.token_family if refresh else None, touch=touch, mutate=mutate,
+            token.application, token.user_id, refresh.token_family if refresh else None, mutate=mutate,
         )
         # A revoked family cannot become valid when all policies are disabled.
         valid = valid and get_access_token_model().objects.filter(pk=token.pk).exists()
     if not valid:
         raise ClientSessionExpired(session)
     return session
+
+
+@contextmanager
+def client_session_control(token):
+    """Keep validation and the complete state change under the same locks."""
+    with client_policy_lock(), transaction.atomic():
+        yield validate_access_token(token, mutate=True)
+
+
+def client_lock_version(session, *, create=False, rotate=False):
+    """Caller holds client_session_control; cache loss must invalidate old unlocks."""
+    # Read from the primary: a lagging Redis replica could accept an old version.
+    client = get_redis_client()
+    key = cache.make_key(f'client-session-lock:{session.pk}')
+    version = None if rotate else client.get(key)
+    if version is None and (create or rotate):
+        version = uuid4().hex
+        client.set(key, version, ex=CLIENT_LOCK_VERSION_TTL)
+    return version.decode('ascii') if isinstance(version, bytes) else version
+
+
+def clear_client_lock_version(session):
+    # Invalidate before the DB commit. A rollback can require a retry, never reuse
+    # an old unlock. Redis failures must not allow the DB unlock to proceed.
+    get_redis_client().delete(cache.make_key(f'client-session-lock:{session.pk}'))
 
 
 def validate_refresh_token_session(refresh):
@@ -247,6 +311,54 @@ def validate_refresh_token_session(refresh):
         session, valid = _validate_family(refresh.application, refresh.user_id, refresh.token_family, mutate=True)
         refresh.client_login_session = session
         return valid
+
+
+def update_client_session_lifetimes(policy, *, user_id=None):
+    """Recalculate live logins from their own login times; never revive expired ones."""
+    from collections import defaultdict
+    from django.db.models import Case, DateTimeField, F, Q, Value, When
+    from users.models import Preference
+    from authentication.services.idle_lock import effective_idle_lock_time
+
+    now = timezone.now()
+    sessions = ClientLoginSession.objects.filter(
+        application__in=client_applications(), revoked_at__isnull=True,
+    ).filter(
+        Q(policy_expires_at__gt=now) |
+        (Q(policy_expires_at__isnull=True) & (Q(expires_at__isnull=True) | Q(expires_at__gt=now)))
+    )
+    if user_id is not None:
+        sessions = sessions.filter(user_id=user_id)
+    preferences = dict(Preference.objects.filter(
+        user_id__in=sessions.values('user_id'), category='security', name='client_max_session_time',
+    ).values_list('user_id', 'value'))
+    groups = defaultdict(list)
+    maximum = policy['max_session_time']
+    for account_id, personal in preferences.items():
+        groups[effective_idle_lock_time(maximum, int(personal))].append(account_id)
+
+    def apply(queryset, minutes):
+        if not minutes:
+            queryset.update(expires_at=None, policy_expires_at=None)
+            return
+        lifetime = timedelta(minutes=minutes)
+        grace_deadline = now + timedelta(minutes=10)
+        queryset.update(
+            expires_at=F('authenticated_at') + lifetime,
+            policy_expires_at=Case(
+                When(authenticated_at__lte=now - lifetime, then=Case(
+                    # Further shortening must not keep extending an existing grace.
+                    When(policy_expires_at__lt=grace_deadline, then=F('policy_expires_at')),
+                    default=Value(grace_deadline), output_field=DateTimeField(),
+                )),
+                default=Value(None), output_field=DateTimeField(),
+            ),
+        )
+
+    # Batch by effective duration; never query personal preferences on ordinary API calls.
+    apply(sessions.exclude(user_id__in=preferences), maximum)
+    for minutes, account_ids in groups.items():
+        apply(sessions.filter(user_id__in=account_ids), minutes)
 
 
 def revoke_client_authorizations(reason='policy_changed'):
@@ -268,35 +380,42 @@ def revoke_client_authorizations(reason='policy_changed'):
         get_grant_model().objects.filter(application__in=applications).delete()
 
 
-def clear_client_login_sessions():
-    """Keep terminated rows for 30 days and while credentials/tickets refer to them."""
-    from django.db.models import Exists, OuterRef
-    from authentication.models import ConnectionToken
+def clear_client_login_sessions(task_log=None):
+    """Keep terminated rows for the login-log retention period and while credentials refer to them."""
+    from django.db.models import Exists, OuterRef, Q
 
     with client_policy_lock(), transaction.atomic():
         # Authentication checks enforce these deadlines even if cleanup never runs.
         # Reclaim expired families here so page-only limits also release token rows.
         policy = client_login_policy()
         now = timezone.now()
-        expired = models.Q(expires_at__lte=now)
-        if policy['max_idle_time']:
-            expired |= models.Q(last_activity_at__lte=now - timedelta(minutes=policy['max_idle_time']))
         for session in ClientLoginSession.objects.select_related('user').filter(
-            expired, revoked_at__isnull=True,
+            Q(policy_expires_at__lte=now) | Q(policy_expires_at__isnull=True, expires_at__lte=now),
+            revoked_at__isnull=True,
         ):
-            _session_is_valid(session, policy, now, mutate=True)
+            valid = _session_is_valid(session, policy, now, mutate=True)
+            if task_log:
+                task_log.checked += 1
+                if valid:
+                    task_log.skip(gettext('The client login session is still valid.'))
+                else:
+                    task_log.processed += 1
+                    task_log.metric(gettext('Client sessions revoked'), 1)
         refresh_tokens = get_refresh_token_model().objects.filter(
             application_id=OuterRef('application_id'), token_family=OuterRef('token_family'),
         )
-        tickets = ConnectionToken._base_manager.filter(client_login_session_id=OuterRef('pk'))
         sessions = ClientLoginSession.objects.annotate(
-            has_refresh=Exists(refresh_tokens), has_ticket=Exists(tickets),
+            has_refresh=Exists(refresh_tokens),
             has_live_refresh=Exists(refresh_tokens.filter(revoked__isnull=True, access_token__isnull=False)),
         )
         # Tokens may have been revoked by the existing OAuth admin or cleanup path.
-        sessions.filter(revoked_at__isnull=True, has_live_refresh=False).update(
+        revoked = sessions.filter(revoked_at__isnull=True, has_live_refresh=False).update(
             revoked_at=timezone.now(), revoke_reason='security_revoke',
         )
+        if task_log:
+            task_log.checked += revoked
+            task_log.processed += revoked
+            task_log.metric(gettext('Client sessions revoked'), revoked)
         # Also reclaim legacy credentials without a login record and credentials
         # whose session was invalidated by a migration or policy change.
         live_sessions = ClientLoginSession.objects.filter(
@@ -306,6 +425,16 @@ def clear_client_login_sessions():
         obsolete = get_refresh_token_model().objects.filter(application__in=client_applications()).annotate(
             has_live_session=Exists(live_sessions),
         ).filter(has_live_session=False)
-        get_access_token_model().objects.filter(pk__in=obsolete.values('access_token_id')).delete()
-        obsolete.delete()
-        sessions.filter(revoked_at__lt=timezone.now() - timedelta(days=30), has_refresh=False, has_ticket=False).delete()
+        access_tokens = get_access_token_model().objects.filter(pk__in=obsolete.values('access_token_id'))
+        if task_log:
+            task_log.delete(access_tokens, label=gettext('Access tokens deleted'))
+            task_log.delete(obsolete, label=gettext('Refresh tokens deleted'))
+        else:
+            access_tokens.delete()
+            obsolete.delete()
+        days = get_log_keep_day('LOGIN_LOG_KEEP_DAYS')
+        expired = sessions.filter(revoked_at__lt=timezone.now() - timedelta(days=days), has_refresh=False)
+        if task_log:
+            task_log.delete(expired, label=gettext('Client login sessions deleted'))
+        else:
+            expired.delete()

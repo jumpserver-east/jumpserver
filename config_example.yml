@@ -16,8 +16,31 @@ BOOTSTRAP_TOKEN:
 # LOG_LEVEL: DEBUG
 # LOG_DIR:
 
-# Session expiration setting, Default 1 hour, Also set expired on on browser close
-# 浏览器Session过期时间，默认 1 小时, 也可以设置浏览器关闭则过期
+# Syslog integration. Enabling SYSLOG_ENABLE also sends audit records to syslog.
+# TLS uses TCP (typically port 6514).
+# Syslog 对接；开启 SYSLOG_ENABLE 后审计记录也会发送到 syslog。
+# 开启 TLS 时强制使用 TCP，通常使用 6514 端口。
+# SYSLOG_ENABLE: false
+# SYSLOG_ADDR: 'syslog.example.com:514'
+# SYSLOG_FACILITY: user
+# SYSLOG_SOCKTYPE: 2  # 1 = TCP, 2 = UDP
+# SYSLOG_USE_SSL: false
+# SYSLOG_SSL_VERIFY: true
+# SYSLOG_SSL_TIMEOUT: 3  # seconds / 秒
+# PEM file paths visible to JumpServer. Files under data/certs are used if present.
+# Without a CA file, use system trust. Client certificate and key are for mTLS.
+# 填写 JumpServer 进程可读取的 PEM 文件路径。默认查找项目 data/certs 下的同名文件。
+# 未提供 CA 时使用系统信任库。双向认证才需要客户端证书和私钥。设置为空字符串可禁用对应文件的自动加载。
+# SYSLOG_SSL_CA: /opt/jumpserver/data/certs/syslog_ca.crt
+# SYSLOG_SSL_CERT: /opt/jumpserver/data/certs/syslog_client.crt
+# SYSLOG_SSL_KEY: /opt/jumpserver/data/certs/syslog_client.key
+# 证书校验使用的主机名；SYSLOG_ADDR 是 IP 而证书签发给域名时填写
+# SYSLOG_SSL_SERVER_HOSTNAME: ''
+
+# Web session lifetime; these settings can also be changed in System settings without restarting.
+# Web 会话有效时长；也可在系统设置中修改，无需重启。
+# When browser-close expiry is enabled, closing all console/Web terminal pages ends this login after 10 seconds.
+# 开启浏览器关闭时重新登录后，全部控制台和 Web 终端页面关闭约 10 秒后，会话失效。
 # SESSION_COOKIE_AGE: 3600
 # SESSION_EXPIRE_AT_BROWSER_CLOSE: false
 
@@ -43,6 +66,19 @@ DB_PORT: 5432
 DB_USER: jumpserver
 DB_PASSWORD:
 DB_NAME: jumpserver
+
+# Experimental, unsupported MySQL 5.7.13+ compatibility; requires DB_ENGINE: mysql.
+# Enable only when upgrading MySQL is impossible. Users must resolve compatibility issues themselves.
+# MySQL 5.7.13+ 实验性兼容模式，默认关闭，仅 DB_ENGINE: mysql 时生效；不支持 MySQL 5.6。
+# 仅供无法升级数据库的用户自助使用，兼容问题需自行排查和解决。
+# utf8mb4 migrations require innodb_large_prefix=ON, innodb_file_format=Barracuda,
+# innodb_default_row_format=DYNAMIC and the standard 16KB InnoDB page size.
+# Existing COMPACT/REDUNDANT tables must also be converted; changing defaults does not convert them.
+# utf8mb4 迁移需启用大索引前缀、Barracuda 文件格式和 DYNAMIC 行格式（标准 16KB 页）。
+# 从 5.6 升级后仍为 COMPACT/REDUNDANT 的旧表也需转换；仅修改默认值不会转换旧表。
+# MySQL 5.7 does not create/enforce CheckConstraint; only existing application validation applies.
+# CHECK 约束在 5.7 下不会落库，只能依赖已有应用校验；save()/update()/批量或直接 SQL 写入不会自动校验。
+# DB_MYSQL57_COMPAT: false
 
 # When Django start it will bind this host and port
 # ./manage.py runserver 127.0.0.1:8080
@@ -273,6 +309,9 @@ REDIS_PORT: 6379
 # SSH_CA_OPENBAO_TTL: 300
 # SSH_CA_OPENBAO_TIMEOUT: 10
 # SSH_CA_OPENBAO_VERIFY_TLS: true
+# Optional: system, custom_ca or none (insecure). When unset, the legacy
+# verification flag and configured CA determine the verification mode.
+# SSH_CA_OPENBAO_CERT_VERIFY_MODE: system
 # Optional PEM CA certificate used to verify an external OpenBao server.
 # SSH_CA_OPENBAO_CACERT_CONTENT: |
 #   -----BEGIN CERTIFICATE-----
@@ -319,17 +358,21 @@ REDIS_PORT: 6379
 # 是否开启 Luna 水印
 # SECURITY_WATERMARK_ENABLED: False
 
-# 浏览器关闭页面后，会话过期
-# SESSION_EXPIRE_AT_BROWSER_CLOSE: False
-
-# 每次 api 请求，session 续期
-# SESSION_SAVE_EVERY_REQUEST: True
+# 请求触发会话续期，同一个会话每分钟最多续期一次。关闭时，从登录成功开始固定计时。
+# 页面中的“系统设置 → 安全设置 → Web 端”可在线修改，新登录生效，无需重启。
+# SESSION_RENEW_ON_REQUEST: False
+# 兼容旧配置 SESSION_SAVE_EVERY_REQUEST，新配置优先。
 
 # 仅允许用户从来源处登录
 # ONLY_ALLOW_AUTH_FROM_SOURCE: False
 
 # 仅允许已存在的用户登录，不允许第三方认证后，自动创建用户
 # ONLY_ALLOW_EXIST_USER_AUTH: False
+
+# 应用授权账号数上限，默认 10；具体账号、全部账号和按属性选择均受此限制。
+# 旧授权在修改范围前保持可用；新授权的动态范围超限后会拒绝取密。
+# 修改后重启 Core，使配置生效。
+# APPLICATION_ACCOUNT_SCOPE_LIMIT: 10
 
 # 人脸识别默认关闭。下载模型后再显式设为 true：
 # uv run python requirements/download_face_models.py

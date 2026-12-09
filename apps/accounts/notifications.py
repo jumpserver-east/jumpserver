@@ -1,5 +1,6 @@
 from django.template.loader import render_to_string
 from django.utils.translation import gettext_lazy as _
+from django.utils.html import format_html
 from premailer import transform
 
 from common.tasks import send_mail_attachment_async, upload_backup_to_obj_storage
@@ -7,6 +8,26 @@ from notifications.notifications import UserMessage
 from terminal.models.component.storage import ReplayStorage
 from users.models import User
 from users.utils import activate_user_language
+
+
+
+
+class CredentialSourceReadyMsg(UserMessage):
+    subject = _('Account rotation is ready for source secret change')
+
+    def __init__(self, user, credential):
+        self.credential = credential
+        super().__init__(user)
+
+    def get_html_msg(self):
+        return {
+            'subject': str(self.subject),
+            'message': format_html('<p>{}</p>', _(
+                'Credential policy "{name}" has switched to the backup account. '
+                'Required client confirmations are complete, and the original account had no successful '
+                'JumpServer secret fetch for {minutes} minutes. The original account secret can now be changed.'
+            ).format(name=self.credential.name, minutes=self.credential.source_no_traffic_minutes)),
+        }
 
 
 class AccountBackupExecutionTaskMsg:
@@ -17,16 +38,16 @@ class AccountBackupExecutionTaskMsg:
         self.user = user
 
     @property
-    def message(self):
+    def message(self) -> str:
         name = self.name
         if self.user.secret_key:
             return _('{} - The account backup passage task has been completed.'
                      ' See the attachment for details').format(name)
         else:
-            return _("{} - The account backup passage task has been completed: "
-                     "the encryption password has not been set - "
-                     "please go to personal information -> Basic file encryption password for preference settings"
-                     ).format(name)
+            return _(
+                '{} - Account backup completed. No file encryption password is set. '
+                'Set one in Personal Settings → Security settings → File encryption.'
+            ).format(name)
 
     def publish(self, attachment_list=None):
         with activate_user_language(self.user):
@@ -63,16 +84,17 @@ class ChangeSecretExecutionTaskMsg:
         self.summary = summary
 
     @property
-    def message(self):
+    def message(self) -> str:
         name = self.name
         if self.user.secret_key:
             default_message = _('{} - The encryption change task has been completed. '
                                 'See the attachment for details').format(name)
 
         else:
-            default_message = _("{} - The encryption change task has been completed: the encryption "
-                                "password has not been set - please go to personal information -> "
-                                "set encryption password in preferences").format(name)
+            default_message = _(
+                '{} - Password change completed. No file encryption password is set. '
+                'Set one in Personal Settings → Security settings → File encryption.'
+            ).format(name)
         return self.summary + '\n' + default_message
 
     def publish(self, attachments=None):

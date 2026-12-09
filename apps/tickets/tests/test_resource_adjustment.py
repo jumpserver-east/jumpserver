@@ -1,14 +1,16 @@
 from datetime import timedelta
-from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.db import transaction
-from django.test import TestCase, override_settings
+from django.test import override_settings
 from django.utils import timezone
+from django.utils.translation import override
+from rest_framework.views import APIView
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from accounts.models import Account
-from assets.models import Asset
+from assets.models import Asset, Protocol
 from orgs.utils import tmp_to_org, tmp_to_root_org
 from perms.models import AssetPermission
 from rbac.models import Permission, Role, RoleBinding
@@ -20,12 +22,11 @@ from tickets.tests import test_plugins
 from tickets.tests.test_workflow import approval_definition
 from tickets.workflow.business import submit_ticket
 from tickets.workflow.resources import adjustment_status, resource_availability
+from users.models import User
 
 
 @override_settings(TICKET_APPLY_ASSET_SCOPE='permed_valid')
-class ResourceAdjustmentTests(TestCase):
-    setUpTestData = test_plugins.TicketPluginTests.__dict__['setUpTestData']
-    setUp = test_plugins.TicketPluginTests.setUp
+class ResourceAdjustmentTests(test_plugins.TicketPluginFixture):
     workflow = test_plugins.TicketPluginTests.workflow
     serializer = test_plugins.TicketPluginTests.serializer
     payload = test_plugins.TicketPluginTests.payload
@@ -39,6 +40,7 @@ class ResourceAdjustmentTests(TestCase):
                                                         content_type__app_label__in=['assets', 'accounts']))
         RoleBinding.objects_raw.create(user=user, role=role, org=org, scope='org')
         user.expire_rbac_perms_cache()
+        return role
 
     def resources(self, ticket_type='view_secret'):
         if ticket_type == 'view_secret':
@@ -83,6 +85,19 @@ class ResourceAdjustmentTests(TestCase):
         return self.call(self.task(instance, user), {
             'expected_revision': revision, 'reason': 'Matched the requested production host',
             'resources': resources or self.resources(instance.ticket.type)}, user=user)
+
+    def test_adjusting_resources_keeps_the_selected_approvers(self):
+        self.create_account()
+        self.grant_query()
+        selector = {'type': 'attrs', 'attrs': [{'name': 'name', 'value': self.alice.name}]}
+        definition = approval_definition([], approvers={'type': 'user_selector', 'value': selector})
+        _, instance = self.deferred(definition=definition)
+        selections = instance.context['approver_selections']
+        User.objects.filter(pk=self.alice.pk).update(name='Changed after submission')
+        self.assertEqual(self.save(instance).status_code, 200)
+        instance.refresh_from_db()
+        self.assertEqual(instance.context['approver_selections'], selections)
+        self.assertEqual(self.task(instance).assignee_id, self.alice.pk)
 
     def test_both_types_save_separately_then_approve_and_preserve_original_description(self):
         self.create_account()
@@ -135,6 +150,44 @@ class ResourceAdjustmentTests(TestCase):
         self.assertFalse(TicketSecretAccess.objects.filter(ticket=ticket).exists())
         self.assertEqual(self.call(task, {'expected_revision': 0, 'reason': 'Too late',
                                           'resources': self.resources()}).status_code, 409)
+
+    def test_resource_options_reuse_permissions_within_and_across_requests(self):
+        self.grant_query()
+        ticket, instance = self.deferred('apply_asset')
+        task = self.task(instance)
+        with patch.object(User, 'get_all_permissions', autospec=True, side_effect=User.get_all_permissions) as calculate:
+            for resource, expected in (('node', self.node), ('asset', self.asset)):
+                response = self.call(task, {'resource': resource}, operation='resource_options')
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertIn(expected.pk, {row['id'] for row in response.data})
+                calculate.assert_called_once_with(self.alice)
+        reviewer = User.objects.get(pk=self.alice.pk)
+        with patch.object(reviewer, 'get_all_permissions', side_effect=AssertionError('Permissions were recomputed')):
+            response = self.call(task, {'resource': 'node'}, user=reviewer, operation='resource_options')
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_resource_options_do_not_reuse_another_organizations_permissions(self):
+        self.grant_query(org=self.other_org)
+        ticket, instance = self.deferred('apply_asset')
+        task = self.task(instance)
+        with tmp_to_org(self.other_org):
+            self.assertIn('assets.view_asset', self.alice.perms)
+        with tmp_to_root_org():
+            for resource in ('asset', 'node'):
+                response = self.call(task, {'resource': resource}, operation='resource_options')
+                self.assertEqual(response.status_code, 403, response.data)
+
+    def test_resource_options_recheck_revoked_node_permission(self):
+        role = self.grant_query()
+        ticket, instance = self.deferred('apply_asset')
+        task = self.task(instance)
+        response = self.call(task, {'resource': 'node'}, operation='resource_options')
+        self.assertEqual(response.status_code, 200, response.data)
+        role.permissions.remove(Permission.objects.get(codename='view_node', content_type__app_label='assets'))
+        for resource, status in (('asset', 200), ('node', 403)):
+            reviewer = User.objects.get(pk=self.alice.pk)
+            response = self.call(task, {'resource': resource}, user=reviewer, operation='resource_options')
+            self.assertEqual(response.status_code, status, response.data)
 
     def test_adjustment_rejects_foreign_accounts_identity_changes_and_stale_saves(self):
         self.create_account()
@@ -241,6 +294,22 @@ class ResourceAdjustmentTests(TestCase):
                 self.assertEqual(task.state, 'pending')
                 self.assertFalse(AssetPermission.objects.filter(pk=ticket.pk).exists())
 
+    def test_excluded_owner_reports_first_approval_after_restart(self):
+        self.grant_query()
+        ticket, instance = self.owner_request('apply_asset')
+        task = self.task(instance)
+        before_context = instance.context
+        Asset.objects.filter(pk=self.asset.pk).update(owner=self.applicant)
+        with override('zh'):
+            response = self.save(instance)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(str(response.data[0]),
+                         '第 1 级审批排除申请人或授权用户后，无可用审批人。请调整审批人配置或选择其他流程。')
+        instance.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(instance.context, before_context)
+        self.assertEqual(task.state, 'pending')
+
     def test_unchanged_asset_owners_preserve_transfer_added_approver_and_deadline(self):
         self.create_account()
         self.grant_query(self.bob)
@@ -264,7 +333,8 @@ class ResourceAdjustmentTests(TestCase):
         self.assertEqual(response.data['state'], 'approved')
 
     def test_description_fallback_is_verified_and_partial_asset_is_preserved(self):
-        request = SimpleNamespace(user=self.applicant, query_params={})
+        request = APIView().initialize_request(APIRequestFactory().get('/'))
+        request.user = self.applicant
         plugin = get_ticket_plugin('view_secret')
         self.assertTrue(resource_availability(plugin, request, self.org.id)['description_allowed'])
         with override_settings(TICKET_APPLY_ASSET_SCOPE='all'):
@@ -313,12 +383,13 @@ class ResourceAdjustmentTests(TestCase):
 
     def test_complete_asset_request_keeps_beneficiary_nodes_dynamic_accounts_and_notice(self):
         self.create_account()
+        Protocol.objects.create(asset=self.asset, name='svnc', port=5922)
         self.grant_query()
         with override_settings(TICKET_APPLY_ASSET_SCOPE='all'):
             values = self.resources('apply_asset')
             values.update(apply_assets=[], apply_nodes=[str(self.node.pk)], apply_accounts=['@ALL', '@USER'],
                           apply_expire_soon_notice_minutes=10)
-            serializer = self.serializer(self.payload('apply_asset', **values))
+            serializer = self.serializer(self.payload('apply_asset', **values, apply_protocols=['svnc']))
             self.assertTrue(serializer.is_valid(), serializer.errors)
             ticket = serializer.save()
             instance = submit_ticket(ticket)
@@ -331,4 +402,28 @@ class ResourceAdjustmentTests(TestCase):
         self.assertEqual(instance.context['request']['expire_soon_notice_minutes'], 10)
         self.assertIn('@USER', instance.context['request']['account_selectors'])
         self.assertEqual(self.call(self.task(instance), {'expected_revision': 1}, operation='approve').data['state'], 'approved')
-        self.assertEqual(AssetPermission.objects.get(pk=ticket.pk).expire_soon_notice_minutes, 10)
+        grant = AssetPermission.objects.get(pk=ticket.pk)
+        self.assertEqual(grant.expire_soon_notice_minutes, 10)
+        self.assertEqual(grant.protocols, ['svnc'])
+
+    @override_settings(TICKET_APPLY_ASSET_SCOPE='all')
+    def test_protocol_scope_must_be_shared_by_all_selected_assets(self):
+        Protocol.objects.create(asset=self.asset, name='ssh', port=22)
+        Protocol.objects.create(asset=self.asset, name='svnc', port=5922)
+        second = Asset.objects.create(name='SSH only', address='192.0.2.20', platform=self.platform)
+        Protocol.objects.create(asset=second, name='ssh', port=2222)
+        Protocol.objects.create(asset=second, name='ssh', port=22)
+        both = [str(self.asset.pk), str(second.pk)]
+        request = APIView().initialize_request(APIRequestFactory().get('/', {'apply_assets': ','.join(both)}))
+        request.user = self.applicant
+        options = resource_availability(get_ticket_plugin('apply_asset'), request, self.org.id)
+        self.assertTrue(options['has_svnc_asset'])
+        self.assertEqual(options['available_protocols'], ['ssh'])
+        values = {**self.resources('apply_asset'), 'apply_assets': both}
+        for protocols in (['svnc'], ['all', 'ssh'], ['ssh', 'unknown']):
+            with self.subTest(protocols=protocols):
+                serializer = self.serializer(self.payload('apply_asset', **values, apply_protocols=protocols))
+                self.assertFalse(serializer.is_valid())
+                self.assertIn('apply_protocols', serializer.errors)
+        serializer = self.serializer(self.payload('apply_asset', **values, apply_protocols=[]))
+        self.assertFalse(serializer.is_valid())

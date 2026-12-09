@@ -1,10 +1,12 @@
 from copy import deepcopy
 from datetime import timedelta
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from django.utils.translation import override
@@ -27,9 +29,22 @@ from tickets.tests.test_workflow import approval_definition
 from tickets.workflow.business import submit_ticket, submit_system_ticket
 from tickets.workflow.engine import WorkflowEngine
 from tickets.workflow.errors import WorkflowConfigurationError, WorkflowConflict
-from tickets.workflow.migration import import_ticket
 from tickets.workflow.publication import publish_workflow
 from users.models import User
+
+
+convert_ticket = import_module('tickets.migrations.0010_ticket_workflow_refactor').import_ticket
+
+
+def import_ticket(ticket_id):
+    state = MigrationLoader(connection).project_state([('tickets', '0010_ticket_workflow_refactor')])
+    TicketModel = state.apps.get_model('tickets', 'Ticket')
+    if WorkflowInstance.objects.filter(ticket_id=ticket_id).exists():
+        return 'SKIP', []
+    with transaction.atomic():
+        warnings = convert_ticket(state.apps, connection.alias, TicketModel.objects.get(pk=ticket_id))
+    instance = WorkflowInstance.objects.get(ticket_id=ticket_id)
+    return f'IMPORTED ({instance.state})', warnings
 
 
 class WorkflowBusinessTests(TestCase):
@@ -74,6 +89,74 @@ class WorkflowBusinessTests(TestCase):
     def task(self, instance, user=None):
         return ApprovalTask.objects.get(node_instance__instance=instance, assignee=user or self.alice, state='pending')
 
+    def test_generated_acl_workflow_names_are_localized_without_changing_identity(self):
+        from tickets.serializers.ticket import TicketSerializer
+        from tickets.serializers.workflow import WorkflowSerializer, WorkflowInstanceDetailSerializer
+        from tickets.workflow.business import get_system_workflow
+        from tickets.workflow.composition import compose_workflows
+
+        workflows = []
+        for ticket_type, label in [('login_confirm', '登录复核'), ('login_asset_confirm', '登录资产复核'),
+                                   ('command_confirm', '命令复核')]:
+            org_id = Organization.ROOT_ID if ticket_type == 'login_confirm' else self.org.id
+            workflow = get_system_workflow(org_id, ticket_type, [self.alice])
+            with override('en'):
+                english = str(workflow.get_type_display())
+            workflows.append((workflow, label, english))
+        combined, _ = compose_workflows(
+            [workflows[1][0], self.workflow('login_asset_confirm')], self.org.id, 'login_asset_confirm',
+        )
+        workflows.append((combined, '组合审批流程', 'Combined approval workflow'))
+        for workflow, chinese, english in workflows:
+            raw_name = workflow.name
+            for language, expected in [('zh', chinese), ('en', english)]:
+                with self.subTest(name=raw_name, language=language), override(language):
+                    self.assertEqual(str(workflow), expected)
+                    data = WorkflowSerializer(workflow).data
+                    self.assertEqual(data['display_name'], expected)
+                    self.assertEqual(data['name'], raw_name)
+                    field = TicketSerializer().fields['workflow']
+                    self.assertEqual(field.to_representation(workflow)['name'], expected)
+                    field = WorkflowInstanceDetailSerializer().fields['workflow_name']
+                    instance = SimpleNamespace(version=workflow.active_version)
+                    self.assertEqual(field.to_representation(field.get_attribute(instance)), expected)
+            with tmp_to_root_org():
+                workflow.refresh_from_db()
+            self.assertEqual(workflow.name, raw_name)
+
+    def test_combined_acl_review_labels_preserve_custom_review_nodes(self):
+        from tickets.serializers.workflow import WorkflowVersionSerializer, ApprovalTaskSerializer
+        from tickets.workflow.business import get_system_workflow
+        from tickets.workflow.composition import compose_workflows
+        from tickets.workflow.preview import upcoming_nodes
+
+        generated = get_system_workflow(self.org.id, 'login_asset_confirm', [self.alice])
+        custom = self.workflow('login_asset_confirm', definition=generated.active_version.as_definition())
+        combined, _ = compose_workflows([custom, generated], self.org.id, 'login_asset_confirm')
+        version = combined.active_version
+        original = version.as_definition()
+        approvals = list(version.nodes.filter(type='approval').order_by('key'))
+        for language, expected in [('zh', ['Review', '审批']), ('en', ['Review', 'Approval'])]:
+            with self.subTest(language=language), override(language):
+                names = WorkflowVersionSerializer.get_node_names(version)
+                self.assertEqual([names[node.key] for node in approvals], expected)
+        ticket = Ticket.objects.create(
+            type='login_asset_confirm', title='Combined review labels', applicant=self.applicant, workflow=combined,
+            org_id=self.org.id,
+        )
+        instance = self.engine.start(ticket, combined, {})
+        with override('zh'):
+            self.assertEqual(ApprovalTaskSerializer(self.task(instance)).data['node_name'], 'Review')
+            preview = [node['name'] for node in upcoming_nodes(instance) if node['type'] == 'approval']
+            self.assertEqual(preview, ['审批'])
+            self.engine.approve(self.task(instance), self.alice)
+            self.assertEqual(ApprovalTaskSerializer(self.task(instance)).data['node_name'], '审批')
+            self.assertEqual([step['name'] for step in ticket.process_map], ['Review', '审批'])
+        version.refresh_from_db()
+        self.assertEqual(version.as_definition(), original)
+        self.assertEqual(custom.active_version.nodes.get(key='review').name, 'Review')
+        self.assertEqual(generated.active_version.nodes.get(key='review').name, 'Review')
+
     def test_asset_grant_uses_snapshot_and_only_final_approval(self):
         ticket = self.ticket(self.workflow(levels=2))
         instance = submit_ticket(ticket)
@@ -117,7 +200,7 @@ class WorkflowBusinessTests(TestCase):
 
     def test_expiry_and_withdrawal_close_ticket_without_grant(self):
         for operation in ('expire', 'cancel'):
-            ticket = self.ticket(self.workflow(timeout=1))
+            ticket = self.ticket(self.workflow(timeout=60))
             instance = submit_ticket(ticket)
             if operation == 'expire':
                 instance.node_instances.filter(state='running').update(deadline=timezone.now() - timedelta(seconds=1))
@@ -150,6 +233,73 @@ class WorkflowBusinessTests(TestCase):
         ticket.refresh_from_db()
         self.assertEqual(ticket.state, 'approved')
         self.assertFalse(ticket.ticket_steps.exists())
+
+    def test_custom_global_login_workflow_supports_users_and_system_roles(self):
+        from rbac.builtin import BuiltinRole
+        from rbac.models import Role, RoleBinding
+
+        role, _ = Role.objects.get_or_create(id=BuiltinRole.system_admin.id,
+                                             defaults={'name': 'SystemAdmin', 'scope': 'system'})
+        RoleBinding.objects_raw.create(user=self.alice, role=role, scope='system')
+        for approvers in ({'type': 'user', 'value': [str(self.alice.pk)]},
+                          {'type': 'role', 'value': [str(role.pk)]}):
+            with self.subTest(approvers=approvers), tmp_to_root_org():
+                workflow = Workflow.objects.create(name=str(uuid4()), type='login_confirm',
+                                                    org_id=Organization.ROOT_ID, enabled=True)
+                publish_workflow(workflow, approval_definition([], approvers=approvers))
+                acl = LoginACL.objects.create(name=str(uuid4()), action='review', workflow=workflow)
+                ticket = acl.create_confirm_ticket(None, self.applicant)
+                instance = WorkflowInstance.objects.get(ticket=ticket)
+                self.assertEqual(instance.state, 'running')
+                self.engine.approve(self.task(instance), self.alice)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.state, 'approved')
+
+    def test_invalid_login_workflow_shows_error_and_clears_login_state(self):
+        import time
+        from django.conf import settings
+        from django.contrib.auth import SESSION_KEY
+        from django.urls import reverse
+        from authentication.views.login import UserLoginWaitConfirmView
+
+        with tmp_to_root_org():
+            # Represent an invalid login workflow published before resolver validation.
+            workflow = Workflow.objects.create(name='Existing invalid login', type='general',
+                                                org_id=Organization.ROOT_ID, enabled=True)
+            publish_workflow(workflow, approval_definition([], approvers={'type': 'org_admin'}))
+            workflow.type = 'login_confirm'
+            workflow.save(update_fields=['type'])
+        acl = LoginACL.objects.create(name='Invalid login approval', action='review', workflow=workflow,
+                                      users={'type': 'ids', 'ids': [str(self.applicant.pk)]})
+        for authenticated in (False, True):
+            with self.subTest(authenticated=authenticated):
+                if authenticated:
+                    self.client.force_login(self.applicant)
+                session = self.client.session
+                session.update({'auth_password': 1, 'user_id': str(self.applicant.pk),
+                                'auth_password_expired_at': time.time() + 600,
+                                'auth_backend': settings.AUTH_BACKEND_MODEL, 'auth_confirm_required': '1',
+                                'auth_acl_id': str(acl.pk)})
+                session.save()
+                self.assertRedirects(self.client.get(reverse('authentication:login-guard')),
+                                     reverse('authentication:login-wait-confirm'), fetch_redirect_response=False)
+                with patch.object(UserLoginWaitConfirmView, 'send_auth_signal') as signal:
+                    response = self.client.post(reverse('authentication:login-wait-confirm'), {'reason': ''})
+                self.assertEqual(response.status_code, 302)
+                self.assertTrue(response.url.startswith(reverse('common:flash-message') + '?code='))
+                self.assertFalse(signal.call_args.kwargs['success'])
+                self.assertEqual(signal.call_args.kwargs['username'], self.applicant.username)
+                page = self.client.get(response.url)
+                self.assertEqual(page.status_code, 200)
+                self.assertTrue(page.context['error'])
+                self.assertFalse(page.context['auto_redirect'])
+                self.assertEqual(page.context['redirect_url'], reverse('authentication:login') + '?admin=1')
+                for key in (SESSION_KEY, 'auth_password', 'auth_confirm_required', 'auth_ticket_id', 'auth_acl_id'):
+                    self.assertNotIn(key, self.client.session)
+                self.assertRedirects(self.client.get(reverse('authentication:login-guard')),
+                                     reverse('authentication:login'), fetch_redirect_response=False)
+                with tmp_to_root_org():
+                    self.assertFalse(Ticket.objects.filter(workflow=workflow).exists())
 
     def test_login_poll_after_guard_preserves_authenticated_session(self):
         import time
@@ -202,6 +352,84 @@ class WorkflowBusinessTests(TestCase):
         session.save()
         self.assertEqual(self.client.get(url).json()['error'], 'login_confirm_error')
         self.assertNotIn(SESSION_KEY, self.client.session)
+
+    def test_login_return_cancels_session_ticket_in_its_own_organization(self):
+        from django.urls import reverse
+
+        acl = LoginACL.objects.create(name='Login cancellation', action='review')
+        acl.reviewers.add(self.alice)
+        url = reverse('api-auth:login-confirm-ticket-status')
+        for authenticated in (False, True):
+            for org_id in (None, self.org.pk, Organization.ROOT_ID):
+                with self.subTest(authenticated=authenticated, org_id=org_id):
+                    self.client.logout()
+                    if authenticated:
+                        self.client.force_login(self.applicant)
+                    ticket = acl.create_confirm_ticket(None, self.applicant)
+                    session = self.client.session
+                    session.update({'auth_ticket_id': str(ticket.pk), 'auth_confirm_required': '1'})
+                    session.save()
+                    headers = {'HTTP_X_JMS_ORG': org_id} if org_id else {}
+                    response = self.client.delete(url, **headers)
+                    self.assertEqual(response.status_code, 200, response.content)
+                    self.assertNotIn('auth_ticket_id', self.client.session)
+                    with tmp_to_root_org():
+                        ticket.refresh_from_db()
+                        instance = WorkflowInstance.objects.get(ticket=ticket)
+                        self.assertEqual((ticket.state, ticket.status), ('closed', 'closed'))
+                        self.assertEqual(instance.state, 'cancelled')
+                        self.assertFalse(instance.node_instances.filter(tasks__state='pending').exists())
+                        self.assertEqual(instance.events.filter(type='workflow.cancelled').count(), 1)
+                    self.assertEqual(self.client.delete(url, **headers).status_code, 200)
+
+    def test_login_return_preserves_finished_approval_results(self):
+        from django.urls import reverse
+
+        acl = LoginACL.objects.create(name='Finished login review', action='review')
+        acl.reviewers.add(self.alice)
+        for action in ('approve', 'reject', 'cancel'):
+            with self.subTest(action=action):
+                ticket = acl.create_confirm_ticket(None, self.applicant)
+                with tmp_to_root_org():
+                    instance = WorkflowInstance.objects.get(ticket=ticket)
+                    if action == 'cancel':
+                        self.engine.cancel(instance, self.applicant)
+                    else:
+                        getattr(self.engine, action)(self.task(instance), self.alice)
+                    ticket.refresh_from_db()
+                    instance.refresh_from_db()
+                    original = (ticket.state, instance.state, instance.events.count())
+                session = self.client.session
+                session['auth_ticket_id'] = str(ticket.pk)
+                session.save()
+                response = self.client.delete(reverse('api-auth:login-confirm-ticket-status'),
+                                              HTTP_X_JMS_ORG=Organization.DEFAULT_ID)
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertNotIn('auth_ticket_id', self.client.session)
+                with tmp_to_root_org():
+                    ticket.refresh_from_db()
+                    instance.refresh_from_db()
+                    self.assertEqual((ticket.state, instance.state, instance.events.count()), original)
+
+    def test_failed_login_cancellation_preserves_session_for_retry(self):
+        from django.urls import reverse
+
+        acl = LoginACL.objects.create(name='Retry login cancellation', action='review')
+        acl.reviewers.add(self.alice)
+        ticket = acl.create_confirm_ticket(None, self.applicant)
+        session = self.client.session
+        session['auth_ticket_id'] = str(ticket.pk)
+        session.save()
+        url = reverse('api-auth:login-confirm-ticket-status')
+        for failure in (WorkflowConfigurationError('Cancellation failed'), WorkflowConflict()):
+            with self.subTest(failure=type(failure).__name__), patch.object(Ticket, 'close', side_effect=failure):
+                response = self.client.delete(url)
+            self.assertEqual(response.status_code, failure.status_code)
+            self.assertEqual(self.client.session['auth_ticket_id'], str(ticket.pk))
+        self.assertEqual(self.client.delete(url).status_code, 200)
+        self.assertNotIn('auth_ticket_id', self.client.session)
+        with tmp_to_root_org():
+            self.assertEqual(WorkflowInstance.objects.get(ticket=ticket).state, 'cancelled')
 
     def test_completed_asset_review_displays_actual_reviewers_from_snapshot(self):
         from authentication.services.connection_acl import acl_state
@@ -277,15 +505,14 @@ class WorkflowBusinessTests(TestCase):
         second = TicketStep.objects.create(ticket=ticket, level=2, state='pending', status='active')
         TicketAssignee.objects.create(step=second, assignee=self.bob)
         Ticket.objects.filter(pk=ticket.pk).update(approval_step=2)
-        self.assertEqual(import_ticket(ticket.pk)[0], 'WOULD IMPORT (running)')
         self.assertFalse(WorkflowInstance.objects.filter(ticket=ticket).exists())
-        import_ticket(ticket.pk, apply=True)
+        import_ticket(ticket.pk)
         instance = WorkflowInstance.objects.get(ticket=ticket)
         self.assertFalse(AssetPermission.objects.filter(pk=ticket.pk).exists())
         self.assertEqual(instance.events.filter(type='approval.approved').count(), 1)
         self.engine.approve(self.task(instance, self.bob), self.bob)
         self.assertTrue(AssetPermission.objects.filter(pk=ticket.pk).exists())
-        self.assertEqual(import_ticket(ticket.pk, apply=True)[0], 'SKIP')
+        self.assertEqual(import_ticket(ticket.pk)[0], 'SKIP')
 
     def test_migration_keeps_historical_reviewer_display_for_tasks_and_events(self):
         for reviewer in (self.alice, None):
@@ -296,7 +523,7 @@ class WorkflowBusinessTests(TestCase):
                 old = TicketAssignee.objects.create(step=step, assignee=reviewer, state='approved')
                 TicketAssignee.objects.filter(pk=old.pk).update(assignee_display=display)
                 Ticket.objects.filter(pk=ticket.pk).update(state='approved', status='closed')
-                import_ticket(ticket.pk, apply=True)
+                import_ticket(ticket.pk)
                 instance = WorkflowInstance.objects.get(ticket=ticket)
                 task = instance.node_instances.get(node__type='approval').tasks.get()
                 event = instance.events.get(type='approval.approved')
@@ -317,14 +544,13 @@ class WorkflowBusinessTests(TestCase):
             with self.subTest(imported=imported):
                 if imported:
                     Ticket.objects.filter(pk=ticket.pk).update(state='approved', status='closed')
-                    import_ticket(ticket.pk, apply=True)
+                    import_ticket(ticket.pk)
                     ticket.refresh_from_db()
                     frozen = deepcopy(ticket.workflow_instance.context)
                 with override('zh-hans'):
                     items = TicketSerializer.get_request_items(ticket)
                     accounts = next(item['value'] for item in items if item['name'] == 'apply_accounts')
-                    expected = (['匿名账号', '手动输入', '指定账号', '同名账号', '@custom', 'ops'] if imported
-                                else ['指定账号', 'ops', '全部', '手动输入', '同名账号', '匿名账号', '@custom'])
+                    expected = ['指定账号', 'ops', '全部', '手动输入', '同名账号', '匿名账号', '@custom']
                     self.assertEqual(accounts, expected)
                     self.assertIn('指定账号', TicketRequestItemsField().to_file_representation(items))
                 ticket.refresh_from_db()
@@ -338,7 +564,7 @@ class WorkflowBusinessTests(TestCase):
                 ticket = self.ticket()
                 step = TicketStep.objects.create(ticket=ticket, state='pending', status='active')
                 TicketAssignee.objects.create(step=step, assignee=self.applicant)
-                self.assertEqual(import_ticket(ticket.pk, apply=True), ('IMPORTED (running)', []))
+                self.assertEqual(import_ticket(ticket.pk), ('IMPORTED (running)', []))
                 instance = WorkflowInstance.objects.get(ticket=ticket)
                 task = self.task(instance, self.applicant)
                 with self.assertRaises(PermissionDenied):
@@ -359,7 +585,7 @@ class WorkflowBusinessTests(TestCase):
         second = TicketStep.objects.create(ticket=ticket, level=2, state='pending')
         for user in (self.applicant, self.bob):
             TicketAssignee.objects.create(step=second, assignee=user)
-        import_ticket(ticket.pk, apply=True)
+        import_ticket(ticket.pk)
         instance = WorkflowInstance.objects.get(ticket=ticket)
         self.engine.approve(self.task(instance), self.alice)
         self.assertFalse(AssetPermission.objects.filter(pk=ticket.pk).exists())
@@ -400,7 +626,7 @@ class WorkflowBusinessTests(TestCase):
                 if missing == 'applicant':
                     ticket.applicant = None
                 ticket.save()
-                result, warnings = import_ticket(ticket.pk, apply=True)
+                result, warnings = import_ticket(ticket.pk)
                 self.assertEqual(result, 'IMPORTED (approved)')
                 self.assertTrue(warnings)
                 Ticket.objects.filter(pk=ticket.pk).update(rel_snapshot={})
@@ -439,7 +665,7 @@ class WorkflowBusinessTests(TestCase):
         TicketAssignee.objects.create(step=step, assignee=self.alice, state='approved')
         Ticket.objects.filter(pk=ticket.pk).update(state='approved', status='closed')
         with patch('tickets.workflow.business.apply_approved_effect') as effect:
-            import_ticket(ticket.pk, apply=True)
+            import_ticket(ticket.pk)
             effect.assert_not_called()
         self.assertEqual(WorkflowInstance.objects.get(ticket=ticket).state, 'approved')
         self.assertFalse(AssetPermission.objects.filter(pk=ticket.pk).exists())
@@ -500,10 +726,43 @@ class WorkflowBusinessTests(TestCase):
         with patch('tickets.notifications.TicketUpdatedToCcUserMessage.publish_async') as notify:
             deliver_event(cc_event.pk)
             notify.assert_called_once()
+        cc_event.data.pop('added_recipients')
+        cc_event.save(update_fields=['data'])
+        with patch('tickets.notifications.TicketUpdatedToCcUserMessage.publish_async') as notify:
+            deliver_event(cc_event.pk)
+            notify.assert_called_once()
         allowed = self.api_request(WorkflowInstanceViewSet, 'retrieve', self.carol, pk=instance.pk)
         self.assertEqual(allowed.status_code, 200, allowed.data)
         denied = self.api_request(ApprovalTaskViewSet, 'approve', self.carol, pk=self.task(instance).pk, method='post')
         self.assertEqual(denied.status_code, 404)
+
+    def test_repeated_cc_recipients_are_displayed_without_duplicate_notifications(self):
+        from tickets.workflow.business import deliver_event
+
+        definition = approval_definition([self.alice])
+        recipients = [[self.carol], [self.carol], [self.carol, self.bob]]
+        definition['nodes'].extend([
+            {'id': f'cc_{index}', 'type': 'cc', 'config': {'users': [str(user.pk) for user in users]}}
+            for index, users in enumerate(recipients)
+        ])
+        definition['edges'] = [['start', 'cc_0'], ['cc_0', 'cc_1'], ['cc_1', 'cc_2'],
+                               ['cc_2', 'approval_0'], ['approval_0', 'end']]
+        instance = submit_ticket(self.ticket(self.workflow(definition=definition)))
+        response = self.api_request(WorkflowInstanceViewSet, 'retrieve', self.applicant, pk=instance.pk)
+        self.assertEqual(response.status_code, 200, response.data)
+        nodes = [node for node in response.data['nodes'] if node['type'] == 'cc']
+        self.assertEqual(len(nodes), len(recipients))
+        for node, users, added in zip(nodes, recipients, [[self.carol], [], [self.bob]]):
+            with self.subTest(node=node['key']):
+                self.assertEqual({item['id'] for item in node['result']['recipients']},
+                                 {str(user.pk) for user in users})
+                event = instance.events.get(type='cc.added', node_instance__node__key=node['key'])
+                self.assertEqual(event.data['recipients'], node['result']['recipients'])
+                with patch('tickets.notifications.TicketUpdatedToCcUserMessage') as notify:
+                    deliver_event(event.pk)
+                    self.assertEqual([call.args[0] for call in notify.call_args_list], added)
+                    self.assertEqual(notify.return_value.publish_async.call_count, len(added))
+        self.assertEqual(set(instance.ticket.cc_users.all()), {self.carol, self.bob})
 
     def test_reassignment_candidates_and_decisions_are_scoped(self):
         ticket = self.ticket(self.workflow(allow_transfer=True))
@@ -548,10 +807,11 @@ class WorkflowBusinessTests(TestCase):
     def test_invalid_legacy_pending_ticket_is_closed_without_effects(self):
         ticket = self.ticket()
         ticket.request_data['apply_nodes'] = []
+        ticket.request_data['apply_assets'] = [str(uuid4())]
         ticket.save(update_fields=['request_data'])
         step = TicketStep.objects.create(ticket=ticket, state='pending', status='active')
         TicketAssignee.objects.create(step=step, assignee=self.alice)
-        result, warnings = import_ticket(ticket.pk, apply=True)
+        result, warnings = import_ticket(ticket.pk)
         self.assertEqual(result, 'IMPORTED (error)')
         self.assertTrue(warnings)
         ticket.refresh_from_db()
@@ -577,6 +837,7 @@ class WorkflowBusinessTests(TestCase):
         previous = Ticket.objects.count()
         response = self.api_request(TicketViewSet, 'open', self.applicant, data={**payload, 'workflow_id': str(invalid.pk)}, method='post', can_audit=True)
         self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn(self.asset.name, str(response.data))
         self.assertEqual(Ticket.objects.count(), previous)
 
     def test_all_accounts_expands_before_conditions_and_does_not_grant_future_names(self):
@@ -594,14 +855,50 @@ class WorkflowBusinessTests(TestCase):
         self.engine.approve(self.task(instance), self.alice)
         self.assertEqual(AssetPermission.objects.get(pk=ticket.pk).accounts, ['root'])
 
+    def test_specified_accounts_select_the_matching_username_branch(self):
+        from accounts.models import Account
+        definition = approval_definition([self.alice], levels=2)
+        definition['nodes'].insert(1, {'id': 'username', 'type': 'condition', 'config': {
+            'field': 'account.username', 'operator': 'eq', 'value': 'root2',
+        }})
+        definition['edges'] = [['start', 'username'], ['username:true', 'approval_0'],
+                               ['username:false', 'approval_1'], ['approval_0', 'end'], ['approval_1', 'end']]
+        workflow = self.workflow(definition=definition)
+        for username, branch in (('root', 'approval_1'), ('root2', 'approval_0')):
+            with self.subTest(username=username):
+                Account.objects.create(asset=self.asset, name=username, username=username)
+                ticket = self.ticket(workflow)
+                ticket.request_data['apply_accounts'] = ['@SPEC', username]
+                ticket.save(update_fields=['request_data'])
+                instance = submit_ticket(ticket)
+                self.assertEqual([account['username'] for account in instance.context['accounts']], [username])
+                self.assertEqual(instance.context['request']['account_selectors'], [username])
+                task = self.task(instance)
+                self.assertEqual(task.node_instance.node.key, branch)
+                self.engine.approve(task, self.alice)
+                self.assertEqual(AssetPermission.objects.get(pk=ticket.pk).accounts, [username])
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.request_data['apply_accounts'], ['@SPEC', username])
+
+    def test_specified_account_marker_requires_an_actual_account(self):
+        ticket = self.ticket()
+        ticket.request_data['apply_accounts'] = ['@SPEC']
+        ticket.save(update_fields=['request_data'])
+        with self.assertRaises(WorkflowConfigurationError):
+            submit_ticket(ticket)
+        self.assertFalse(WorkflowInstance.objects.filter(ticket=ticket).exists())
+
     def test_manual_username_cannot_skip_username_policy(self):
         from tickets.workflow.conditions import evaluate_condition
-        ticket = self.ticket()
-        ticket.request_data['apply_accounts'] = ['@INPUT']
-        ticket.save(update_fields=['request_data'])
-        instance = submit_ticket(ticket)
-        with self.assertRaises(WorkflowConfigurationError):
-            evaluate_condition({'field': 'account.username', 'operator': 'eq', 'value': 'root'}, instance.context)
+        for selectors in (['@INPUT'], ['@SPEC', 'root', '@INPUT']):
+            with self.subTest(selectors=selectors):
+                ticket = self.ticket()
+                ticket.request_data['apply_accounts'] = selectors
+                ticket.save(update_fields=['request_data'])
+                instance = submit_ticket(ticket)
+                self.assertIn({'selector': '@INPUT', 'username': None}, instance.context['accounts'])
+                with self.assertRaises(WorkflowConfigurationError):
+                    evaluate_condition({'field': 'account.username', 'operator': 'eq', 'value': 'root'}, instance.context)
 
     @override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
     def test_login_exemption_starts_only_after_final_commit(self):
