@@ -1,9 +1,10 @@
 import json
+import random
 import threading
 import time
 
 import redis
-from django.core.cache import cache
+from django.core.cache import caches
 from redis.client import PubSub
 
 from common.db.utils import safe_db_connection
@@ -11,9 +12,11 @@ from common.utils import get_logger
 
 logger = get_logger(__name__)
 
+PUBSUB_POLL_INTERVAL = 0.2
 
-def get_redis_client(db=0):
-    client = cache.client.get_client()
+
+def get_redis_client(db=0, *, cache_alias='default'):
+    client = caches[cache_alias].client.get_client()
     assert isinstance(client, redis.Redis)
     return client
 
@@ -24,16 +27,32 @@ class RedisPubSub:
         self.db = db
         self.redis = get_redis_client(db)
 
-    def subscribe(self, _next, error=None, complete=None):
-        ps = self.redis.pubsub()
-        ps.subscribe(self.ch)
-        sub = Subscription(self, ps)
-        sub.keep_handle_msg(_next, error, complete)
-        return sub
+    def _new_pubsub(self):
+        ps = get_redis_client(self.db, cache_alias='pubsub').pubsub()
+        try:
+            ps.subscribe(self.ch)
+        except BaseException:
+            ps.close()
+            raise
+        return ps
 
-    def resubscribe(self, _next, error=None, complete=None):
-        self.redis = get_redis_client(self.db)
-        self.subscribe(_next, error, complete)
+    def subscribe(self, _next, error=None, complete=None):
+        try:
+            ps = self._new_pubsub()
+        except redis.ConnectionError as exc:
+            # redis-py 5.0 reports pool exhaustion as a generic ConnectionError.
+            # Allow a closing listener to finish its read before retrying once.
+            if str(exc) != 'Too many connections':
+                raise
+            time.sleep(PUBSUB_POLL_INTERVAL + 0.05)
+            ps = self._new_pubsub()
+        sub = Subscription(self, ps)
+        try:
+            sub.keep_handle_msg(_next, error, complete)
+        except BaseException:
+            sub.unsubscribe()
+            raise
+        return sub
 
     def publish(self, data):
         data_json = json.dumps(data)
@@ -46,7 +65,12 @@ class Subscription:
         self.pb = pb
         self.ch = pb.ch
         self.sub = sub
-        self.unsubscribed = False
+        self._stopped = threading.Event()
+        self._pubsub_lock = threading.Lock()
+
+    @property
+    def unsubscribed(self):
+        return self._stopped.is_set()
 
     def _handle_msg(self, _next, error, complete):
         """
@@ -56,8 +80,6 @@ class Subscription:
         :param complete: complete msg handler
         :return:
         """
-        msgs = self.sub.listen()
-
         if error is None:
             error = lambda m, i: None
 
@@ -65,37 +87,42 @@ class Subscription:
             complete = lambda: None
 
         try:
-            for msg in msgs:
-                if msg["type"] != "message":
-                    continue
-                item = None
+            while not self.unsubscribed:
                 try:
-                    item_json = msg['data'].decode()
-                    item = json.loads(item_json)
-
-                    with safe_db_connection():
-                        _next(item)
+                    while not self.unsubscribed and self.sub.subscribed:
+                        # Serialize PubSub I/O and cleanup; user callbacks do not
+                        # hold this lock, so cancelling a slow callback releases Redis.
+                        with self._pubsub_lock:
+                            if self.unsubscribed:
+                                break
+                            msg = self.sub.get_message(timeout=PUBSUB_POLL_INTERVAL)
+                        if self.unsubscribed:
+                            break
+                        if not msg or msg['type'] != 'message':
+                            continue
+                        item = None
+                        try:
+                            item = json.loads(msg['data'].decode())
+                            with safe_db_connection():
+                                _next(item)
+                        except Exception as e:
+                            error(msg, item)
+                            logger.error('Subscribe handler handle msg error: {}'.format(e))
+                    break
                 except Exception as e:
-                    error(msg, item)
-                    logger.error('Subscribe handler handle msg error: {}'.format(e))
-        except Exception as e:
-            if self.unsubscribed:
-                logger.debug('Subscription unsubscribed')
-            else:
-                logger.error('Consume msg error: {}'.format(e))
-                self.retry(_next, error, complete)
-                return
-
-        try:
-            complete()
-        except Exception as e:
-            logger.error('Complete subscribe error: {}'.format(e))
-            pass
-
-        try:
-            self.unsubscribe()
-        except Exception as e:
-            logger.error("Redis observer close error: {}".format(e))
+                    if self.unsubscribed:
+                        break
+                    logger.error('Consume msg error: {}'.format(e))
+                    if not self.retry():
+                        break
+        finally:
+            self._stopped.set()
+            with self._pubsub_lock:
+                self._close_pubsub()
+            try:
+                complete()
+            except Exception as e:
+                logger.error('Complete subscribe error: {}'.format(e))
 
     def keep_handle_msg(self, _next, error, complete):
         t = threading.Thread(target=self._handle_msg, args=(_next, error, complete))
@@ -104,23 +131,42 @@ class Subscription:
         return t
 
     def unsubscribe(self):
-        self.unsubscribed = True
-        logger.info(f"Unsubscribed from channel: {self.sub}")
+        self._stopped.set()
+        # Do not block the ASGI event loop waiting for an in-flight Redis read.
+        # The listener's finally handles that case once its bounded read finishes.
+        if self._pubsub_lock.acquire(blocking=False):
+            try:
+                self._close_pubsub()
+            finally:
+                self._pubsub_lock.release()
+
+    def _close_pubsub(self):
+        # Called with _pubsub_lock held; Redis PubSub.reset is not thread-safe.
+        if self.sub.connection is None:
+            return
         try:
             self.sub.close()
         except Exception as e:
             logger.warning(f'Unsubscribe msg error: {e}')
 
-    def retry(self, _next, error, complete):
+    def retry(self):
         logger.info('Retry subscribe channel: {}'.format(self.ch))
+        with self._pubsub_lock:
+            self._close_pubsub()
         times = 0
-
-        while True:
+        while not self.unsubscribed:
             try:
-                self.unsubscribe()
-                self.pb.resubscribe(_next, error, complete)
-                break
+                with self._pubsub_lock:
+                    if self.unsubscribed:
+                        break
+                    # Keep the original Subscription handle and its stop signal.
+                    self.sub = self.pb._new_pubsub()
+                return not self.unsubscribed
             except Exception as e:
                 logger.error('Retry #{} {} subscribe channel error: {}'.format(times, self.ch, e))
                 times += 1
-                time.sleep(times * 2)
+                # Stagger retries across subscribers after a shared Redis outage.
+                delay = min(times * 2, 30) + random.uniform(0, 1)
+                if self._stopped.wait(delay):
+                    break
+        return False

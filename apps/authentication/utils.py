@@ -16,6 +16,7 @@ from common.utils import get_ip_city, get_request_ip
 from common.utils import get_logger, get_object_or_none
 from common.utils import static_or_direct
 from common.utils.http import is_true
+from common.utils.phone import normalize_phone_number
 from users.models import User
 from .notifications import DifferentCityLoginMessage
 
@@ -53,17 +54,23 @@ def check_different_city_login_if_need(user, request):
     if is_private:
         return
     usernames = [user.username, f"{user.name}({user.username})"]
-    login_logs = UserLoginLog.objects.filter(
-        username__in=usernames, status=True,
-    ).exclude(city__in=city_white)
-    if not login_logs.exists():
+    last_login = UserLoginLog.objects.exclude(
+        city__in=city_white
+    ).filter(username__in=usernames, status=True).only('city').first()
+    if last_login is None:
         return
 
     city = get_ip_city(ip)
-    if login_logs.filter(
+    if city == last_login.city:
+        return
+
+    last_cities = UserLoginLog.objects.filter(
         datetime__gte=timezone.now() - timedelta(days=7),
-        city=city,
-    ).exists():
+        username__in=usernames,
+        status=True
+    ).exclude(city__in=city_white).values_list('city', flat=True).distinct()
+
+    if city in last_cities:
         return
 
     DifferentCityLoginMessage(user, ip, city).publish_async()
@@ -95,7 +102,11 @@ def build_absolute_uri_for_oidc(request, path=None):
 def check_user_property_is_correct(username, **properties):
     user = get_object_or_none(User, username=username)
     for attr, value in properties.items():
-        if getattr(user, attr, None) != value:
+        stored_value = getattr(user, attr, None)
+        if attr == 'phone':
+            stored_value = normalize_phone_number(stored_value)
+            value = normalize_phone_number(value)
+        if stored_value != value:
             user = None
             break
     return user

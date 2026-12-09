@@ -197,6 +197,7 @@ class Config(dict):
         'DB_USER': 'root',
         'DB_PASSWORD': '',
         'DB_USE_SSL': False,
+        'DB_MYSQL57_COMPAT': False,
         'REDIS_HOST': '127.0.0.1',
         'REDIS_PORT': 6379,
         'REDIS_PASSWORD': '',
@@ -599,6 +600,10 @@ class Config(dict):
         'TERMINAL_SESSION_KEEP_DURATION': 200,
         'TERMINAL_HOST_KEY': '',
         'TERMINAL_COMMAND_STORAGE': {},
+        # 外部命令存储(如 ES)写入可检索前，延迟统计会话命令数
+        'SESSION_COMMAND_AMOUNT_DELAY': 5,
+        'SESSION_COMMAND_AMOUNT_RETRY_DELAY': 10,
+        'SESSION_COMMAND_AMOUNT_RECONCILE_HOURS': 24,
         # 未来废弃(目前迁移会用)
         'TERMINAL_RDP_ADDR': '',
         # 保留(Luna还在用)
@@ -730,6 +735,12 @@ class Config(dict):
         'SESSION_ENGINE': 'cache',
         'SESSION_SAVE_EVERY_REQUEST': True,
         'SERVER_REPLAY_STORAGE': {},
+        # S3 类对象存储（MinIO 等）的连接超时、读超时（秒）、单次请求最大尝试次数,
+        # 以及连不上后多少秒内跳过该存储
+        'OBJECT_STORAGE_CONNECT_TIMEOUT': 5,
+        'OBJECT_STORAGE_READ_TIMEOUT': 60,
+        'OBJECT_STORAGE_MAX_ATTEMPTS': 2,
+        'OBJECT_STORAGE_UNAVAILABLE_TTL': 60,
         'SECURITY_DATA_CRYPTO_ALGO': None,
         'GMSSL_ENABLED': False,
         # 操作日志变更字段的存储ES配置
