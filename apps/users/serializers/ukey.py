@@ -10,5 +10,5 @@ class UKeySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = UKey
-        read_only_fields = ['date_created', 'date_updated']
-        fields = ['id', 'user', 'u_key_serial', 'u_key_public_key'] + read_only_fields
+        read_only_fields = ['user', 'date_created', 'date_updated']
+        fields = ['id', 'u_key_serial', 'u_key_public_key'] + read_only_fields

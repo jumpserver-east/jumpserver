@@ -13792,6 +13792,10 @@ msgstr "FTP 日志 HMAC"
 msgid "Password change log HMAC"
 msgstr "改密日志 HMAC"
 
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "已绑定 USB Key"
+
 #: authentication/templates/authentication/bind_ukey.html:19
 msgid "USB Key Bind"
 msgstr "USB Key 绑定"
