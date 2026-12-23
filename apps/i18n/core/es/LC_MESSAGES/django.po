@@ -14403,6 +14403,111 @@ msgstr "Importación de licencia exitosa"
 msgid "Invalid license"
 msgstr "Licencia no válida"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "Registro de operaciones HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "Registro de inicio de sesión HMAC"
+
+#: audits/models.py:367
+msgid "FTP log HMAC"
+msgstr "Registro FTP HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "Registro de cambio de contraseña HMAC"
+
+#: authentication/templates/authentication/bind_ukey.html:19
+msgid "USB Key Bind"
+msgstr "Vincular USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:30
+#: users/models/ukey.py:18
+msgid "USB Key Serial"
+msgstr "Número de serie del USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:36
+#: users/models/ukey.py:21 users/serializers/ukey.py:9
+msgid "USB Key Public Key"
+msgstr "USB Key 公钥"
+
+#: authentication/templates/authentication/bind_ukey.html:40
+msgid "Click to get USB Key information"
+msgstr "Haga clic para obtener información del USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:43
+msgid "Remove USB Key binding"
+msgstr "Eliminar la vinculación del USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:58
+#: authentication/templates/authentication/login_ukey.html:61
+msgid "Failed to load plugin, error code: "
+msgstr "Error al cargar el control, código de error:"
+
+#: authentication/templates/authentication/bind_ukey.html:65
+#: authentication/templates/authentication/login_ukey.html:68
+msgid ""
+"Failed to bind application, please check if the Key is initialized, error "
+"code: "
+msgstr ""
+"Falló la vinculación de la aplicación, verifique si se inicializó la Key, "
+"código de error:"
+
+#: authentication/templates/authentication/bind_ukey.html:68
+#: authentication/templates/authentication/login_ukey.html:71
+msgid "No USB Key found"
+msgstr "未找到任何USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:80
+#: authentication/templates/authentication/login_ukey.html:90
+msgid "No container found, error code: "
+msgstr "无容器，错误码："
+
+#: authentication/templates/authentication/bind_ukey.html:85
+msgid "Failed to export public key, error code: "
+msgstr "Error al exportar la clave pública, código de error:"
+
+#: authentication/templates/authentication/login_ukey.html:42
+msgid "Key PIN code"
+msgstr "Key PIN 码"
+
+#: authentication/templates/authentication/login_ukey.html:84
+msgid "Failed to verify user password, error code: "
+msgstr "Falló la verificación de la contraseña del usuario, código de error:"
+
+#: authentication/templates/authentication/login_ukey.html:98
+msgid "Signature failed, error code: "
+msgstr "签名失败，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:101
+msgid "Data digest failed, error code: "
+msgstr "Error al generar el resumen de datos, código de error:"
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "ID de registro"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "Campos de cifrado"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "Valor de cifrado"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "Verificación HMAC"
+
+#: users/models/ukey.py:24
+msgid "User UKey"
+msgstr ""
+"用户的 USB Key\n"
+"\n"
+"No se encontró ninguna USB Key"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "El ticket ya ha sido cerrado"
 

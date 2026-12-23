@@ -14134,6 +14134,102 @@ msgstr "ライセンスのインポートに成功"
 msgid "Invalid license"
 msgstr "ライセンスが無効です"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "操作ログ HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "ユーザーログインログ HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "パスワード変更ログ HMAC"
+
+#: authentication/templates/authentication/bind_ukey.html:19
+msgid "USB Key Bind"
+msgstr "USBキー バインド"
+
+#: authentication/templates/authentication/bind_ukey.html:30
+#: users/models/ukey.py:18
+msgid "USB Key Serial"
+msgstr "USBキー シリアル番号"
+
+#: authentication/templates/authentication/bind_ukey.html:36
+#: users/models/ukey.py:21 users/serializers/ukey.py:9
+msgid "USB Key Public Key"
+msgstr "USBキーの公開鍵"
+
+#: authentication/templates/authentication/bind_ukey.html:40
+msgid "Click to get USB Key information"
+msgstr "USBキー情報を取得するにはクリックしてください"
+
+#: authentication/templates/authentication/bind_ukey.html:43
+msgid "Remove USB Key binding"
+msgstr "USBキーのバインドを解除"
+
+#: authentication/templates/authentication/bind_ukey.html:58
+#: authentication/templates/authentication/login_ukey.html:61
+msgid "Failed to load plugin, error code: "
+msgstr "コントロールの読み込みに失敗しました、エラーコード："
+
+#: authentication/templates/authentication/bind_ukey.html:65
+#: authentication/templates/authentication/login_ukey.html:68
+msgid ""
+"Failed to bind application, please check if the Key is initialized, error "
+"code: "
+msgstr "アプリケーションのバインドに失敗しました。Keyの初期化が必要かご確認ください、エラーコード："
+
+#: authentication/templates/authentication/bind_ukey.html:68
+#: authentication/templates/authentication/login_ukey.html:71
+msgid "No USB Key found"
+msgstr "未找到任何USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:80
+#: authentication/templates/authentication/login_ukey.html:90
+msgid "No container found, error code: "
+msgstr "USBキーが見つかりませんでした"
+
+#: authentication/templates/authentication/bind_ukey.html:85
+msgid "Failed to export public key, error code: "
+msgstr "公開鍵のエクスポートに失敗しました、エラーコード："
+
+#: authentication/templates/authentication/login_ukey.html:42
+msgid "Key PIN code"
+msgstr "キーPINコード"
+
+#: authentication/templates/authentication/login_ukey.html:84
+msgid "Failed to verify user password, error code: "
+msgstr "ユーザーパスワードの検証に失敗しました、エラーコード："
+
+#: authentication/templates/authentication/login_ukey.html:98
+msgid "Signature failed, error code: "
+msgstr "更新に成功しました"
+
+#: authentication/templates/authentication/login_ukey.html:101
+msgid "Data digest failed, error code: "
+msgstr "データ要約に失敗しました、エラーコード："
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "レコード ID"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "暗号化フィールド"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "暗号化値"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "HMAC 検証"
+
+#: users/models/ukey.py:24
+msgid "User UKey"
+msgstr "キー PIN コード"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "チケットはすでに閉じています"
 

@@ -5,6 +5,7 @@ from django.utils import timezone
 from accounts.models import Account
 from assets.models import Asset
 from common.decorators import merge_delay_run
+from common.utils.verify_hmac import hmac_handler
 from terminal.models import Session
 
 
@@ -46,3 +47,14 @@ def on_session_finished(sender, instance: Session, created, **kwargs):
         return
     # 清理一次可能因 task 未执行的缓存数据
     Session.unlock_session(instance.id)
+
+
+@receiver(post_save, sender=Session)
+def on_session_created_hmac(sender, instance: Session, created, **kwargs):
+    if not hmac_handler.enable:
+        return
+    from terminal.models import SessionHmac
+    if created:
+        hmac_handler.create_hmac_record(SessionHmac, instance.id, instance)
+    else:
+        hmac_handler.update_hmac_record(SessionHmac, instance.id, instance)

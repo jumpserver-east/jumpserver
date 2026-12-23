@@ -13776,6 +13776,110 @@ msgstr "许可证导入成功"
 msgid "Invalid license"
 msgstr "许可证无效"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "操作日志 HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "用户登录日志 HMAC"
+
+#: audits/models.py:367
+msgid "FTP log HMAC"
+msgstr "FTP 日志 HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "改密日志 HMAC"
+
+#: authentication/templates/authentication/bind_ukey.html:19
+msgid "USB Key Bind"
+msgstr "USB Key 绑定"
+
+#: authentication/templates/authentication/bind_ukey.html:30
+#: users/models/ukey.py:18
+msgid "USB Key Serial"
+msgstr "USB Key 序列号"
+
+#: authentication/templates/authentication/bind_ukey.html:36
+#: users/models/ukey.py:21 users/serializers/ukey.py:9
+msgid "USB Key Public Key"
+msgstr "USB Key 公钥"
+
+#: authentication/templates/authentication/bind_ukey.html:40
+msgid "Click to get USB Key information"
+msgstr "点击获取USB Key信息"
+
+#: authentication/templates/authentication/bind_ukey.html:43
+msgid "Remove USB Key binding"
+msgstr "移除USB Key绑定"
+
+#: authentication/templates/authentication/bind_ukey.html:58
+#: authentication/templates/authentication/login_ukey.html:61
+msgid "Failed to load plugin, error code: "
+msgstr "加载控件失败，错误码："
+
+#: authentication/templates/authentication/bind_ukey.html:65
+#: authentication/templates/authentication/login_ukey.html:68
+msgid ""
+"Failed to bind application, please check if the Key is initialized, error "
+"code: "
+msgstr "绑定应用失败，确定是否初始化Key，错误码："
+
+#: authentication/templates/authentication/bind_ukey.html:68
+#: authentication/templates/authentication/login_ukey.html:71
+msgid "No USB Key found"
+msgstr "未找到任何USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:80
+#: authentication/templates/authentication/login_ukey.html:90
+msgid "No container found, error code: "
+msgstr "无容器，错误码："
+
+#: authentication/templates/authentication/bind_ukey.html:85
+msgid "Failed to export public key, error code: "
+msgstr "导出公钥错误，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:42
+msgid "Key PIN code"
+msgstr "Key PIN 码"
+
+#: authentication/templates/authentication/login_ukey.html:84
+msgid "Failed to verify user password, error code: "
+msgstr "验证用户密码失败，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:98
+msgid "Signature failed, error code: "
+msgstr "签名失败，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:101
+msgid "Data digest failed, error code: "
+msgstr "数据摘要失败，错误码："
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "记录 ID"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "加密字段"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "加密值"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "HMAC 校验"
+
+#: templates/resource_download.html:36
+msgid "Microsoft"
+msgstr "微软"
+
+#: users/models/ukey.py:24
+msgid "User UKey"
+msgstr "用户的 USB Key"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "工单已经关闭"
 

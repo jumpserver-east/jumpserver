@@ -14199,6 +14199,110 @@ msgstr "Nhập giấy phép thành công"
 msgid "Invalid license"
 msgstr "Giấy phép không hợp lệ"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "Nhật ký hoạt động HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "Nhật ký đăng nhập HMAC"
+
+#: audits/models.py:367
+msgid "FTP log HMAC"
+msgstr "Nhật ký FTP HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "Nhật ký thay đổi mật khẩu HMAC"
+
+#: authentication/templates/authentication/bind_ukey.html:19
+msgid "USB Key Bind"
+msgstr "USB Key ràng buộc"
+
+#: authentication/templates/authentication/bind_ukey.html:30
+#: users/models/ukey.py:18
+msgid "USB Key Serial"
+msgstr "Số sê-ri USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:36
+#: users/models/ukey.py:21 users/serializers/ukey.py:9
+msgid "USB Key Public Key"
+msgstr "USB Key 公钥"
+
+#: authentication/templates/authentication/bind_ukey.html:40
+msgid "Click to get USB Key information"
+msgstr "Nhấn để lấy thông tin USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:43
+msgid "Remove USB Key binding"
+msgstr "Gỡ bỏ ràng buộc USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:58
+#: authentication/templates/authentication/login_ukey.html:61
+msgid "Failed to load plugin, error code: "
+msgstr "Tải thành phần thất bại, mã lỗi:"
+
+#: authentication/templates/authentication/bind_ukey.html:65
+#: authentication/templates/authentication/login_ukey.html:68
+msgid ""
+"Failed to bind application, please check if the Key is initialized, error "
+"code: "
+msgstr ""
+"Ràng buộc ứng dụng thất bại, xác định có nên khởi tạo Key không, mã lỗi:"
+
+#: authentication/templates/authentication/bind_ukey.html:68
+#: authentication/templates/authentication/login_ukey.html:71
+msgid "No USB Key found"
+msgstr "未找到任何USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:80
+#: authentication/templates/authentication/login_ukey.html:90
+msgid "No container found, error code: "
+msgstr "无容器，错误码："
+
+#: authentication/templates/authentication/bind_ukey.html:85
+msgid "Failed to export public key, error code: "
+msgstr "Xuất khóa công khai lỗi, mã lỗi:"
+
+#: authentication/templates/authentication/login_ukey.html:42
+msgid "Key PIN code"
+msgstr "Key PIN 码"
+
+#: authentication/templates/authentication/login_ukey.html:84
+msgid "Failed to verify user password, error code: "
+msgstr "Xác thực mật khẩu người dùng thất bại, mã lỗi:"
+
+#: authentication/templates/authentication/login_ukey.html:98
+msgid "Signature failed, error code: "
+msgstr "签名失败，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:101
+msgid "Data digest failed, error code: "
+msgstr "Tổng hợp dữ liệu thất bại, mã lỗi:"
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "ID bản ghi"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "Trường mã hóa"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "Giá trị mã hóa"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "Xác minh HMAC"
+
+#: users/models/ukey.py:24
+msgid "User UKey"
+msgstr ""
+"用户的 USB Key\n"
+"←TRANSLATION→\n"
+"Không tìm thấy bất kỳ USB Key nào"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "Phiếu công việc đã đóng"
 

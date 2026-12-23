@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 #
+import base64
 import inspect
 import threading
 import time
 import uuid
 from functools import partial
 from typing import Callable
-from werkzeug.local import Local
 
 from django.conf import settings
 from django.contrib import auth
@@ -14,7 +14,6 @@ from django.contrib.auth import (
     BACKEND_SESSION_KEY, load_backend,
     PermissionDenied, user_login_failed, _clean_credentials,
 )
-from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Q
@@ -22,6 +21,7 @@ from django.shortcuts import reverse, redirect, get_object_or_404
 from django.utils.http import urlencode
 from django.utils.translation import gettext as _
 from rest_framework.request import Request
+from werkzeug.local import Local
 
 from acls.models import LoginACL
 from jumpserver.settings.auth import AUTHENTICATION_BACKENDS_THIRD_PARTY
@@ -40,12 +40,14 @@ logger = get_logger(__name__)
 # 模块级别的线程上下文，用于 authenticate 函数中标记当前线程
 _auth_thread_context = Local()
 
+
 # 保存 Django 原始的 get_or_create 方法（在模块加载时保存一次）
 def _save_original_get_or_create():
     """保存 Django 原始的 get_or_create 方法"""
     from django.contrib.auth import get_user_model as get_user_model_func
     UserModel = get_user_model_func()
     return UserModel.objects.get_or_create
+
 
 _django_original_get_or_create = _save_original_get_or_create()
 
@@ -72,21 +74,21 @@ def _authenticate_context(func):
     - 防止跨请求或跨线程的状态污染
     """
     from functools import wraps
-    
+
     @wraps(func)
     def wrapper(request=None, **credentials):
         from django.contrib.auth import get_user_model
-        
+
         UserModel = get_user_model()
-        
+
         def custom_get_or_create(*args, **kwargs):
             create_username = kwargs.get('username')
             logger.debug(f"get_or_create: thread_id={threading.get_ident()}, username={create_username}")
 
             # 如果当前线程正在执行 authenticate 且仅允许已存在用户认证，则提前判断用户是否存在
             if (
-                getattr(_auth_thread_context, 'in_authenticate', False) and 
-                settings.ONLY_ALLOW_EXIST_USER_AUTH
+                    getattr(_auth_thread_context, 'in_authenticate', False) and
+                    settings.ONLY_ALLOW_EXIST_USER_AUTH
             ):
                 try:
                     UserModel.objects.get(username=create_username)
@@ -95,8 +97,7 @@ def _authenticate_context(func):
 
             # 调用 Django 原始方法（已是绑定方法，直接传参）
             return _django_original_get_or_create(*args, **kwargs)
-        
-        
+
         try:
             # 执行前：设置线程上下文和 monkey-patch
             setattr(_auth_thread_context, 'in_authenticate', True)
@@ -115,7 +116,7 @@ def _authenticate_context(func):
                 UserModel.objects.get_or_create = _django_original_get_or_create
             except Exception:
                 pass
-    
+
     return wrapper
 
 
@@ -158,7 +159,7 @@ def authenticate(request=None, **credentials):
         except TypeError:
             # This backend doesn't accept these credentials as arguments. Try the next one.
             continue
-        
+
         try:
             user = backend.authenticate(request, **credentials)
         except PermissionDenied:
@@ -349,6 +350,11 @@ class MFAMixin:
         if self.request.session.get('auth_mfa') and \
                 self.request.session.get('auth_mfa_username') == user.username:
             return
+
+        if settings.SECURITY_MFA_BY_USBKEY and not user.user_usb_key.exists():
+            bind_url = reverse('authentication:ukey-bind', kwargs={'user_id': str(user.id)})
+            raise errors.MFAUnsetError(bind_url, user, self.request)
+
         if not user.mfa_enabled:
             return
 

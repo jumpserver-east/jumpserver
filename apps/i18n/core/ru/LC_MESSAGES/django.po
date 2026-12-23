@@ -14396,6 +14396,107 @@ msgstr "Лицензия успешно импортирована"
 msgid "Invalid license"
 msgstr "Лицензия недействительна"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "Журнал операций HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "Журнал входа пользователя HMAC"
+
+#: audits/models.py:367
+msgid "FTP log HMAC"
+msgstr "Журнал FTP HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "Журнал изменения пароля HMAC"
+
+#: authentication/templates/authentication/bind_ukey.html:19
+msgid "USB Key Bind"
+msgstr "Привязка USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:30
+#: users/models/ukey.py:18
+msgid "USB Key Serial"
+msgstr "Серийный номер USB Key"
+
+#: authentication/templates/authentication/bind_ukey.html:36
+#: users/models/ukey.py:21 users/serializers/ukey.py:9
+msgid "USB Key Public Key"
+msgstr "USB Key 公钥"
+
+#: authentication/templates/authentication/bind_ukey.html:40
+msgid "Click to get USB Key information"
+msgstr "Публичный ключ USB‑ключа"
+
+#: authentication/templates/authentication/bind_ukey.html:43
+msgid "Remove USB Key binding"
+msgstr "点击获取USB Key信息"
+
+#: authentication/templates/authentication/bind_ukey.html:58
+#: authentication/templates/authentication/login_ukey.html:61
+msgid "Failed to load plugin, error code: "
+msgstr "Ошибка загрузки компонента, код ошибки:"
+
+#: authentication/templates/authentication/bind_ukey.html:65
+#: authentication/templates/authentication/login_ukey.html:68
+msgid ""
+"Failed to bind application, please check if the Key is initialized, error "
+"code: "
+msgstr ""
+"Ошибка привязки приложения, проверьте инициализацию ключа, код ошибки:"
+
+#: authentication/templates/authentication/bind_ukey.html:68
+#: authentication/templates/authentication/login_ukey.html:71
+msgid "No USB Key found"
+msgstr "Нажмите, чтобы получить информацию о USB‑ключе"
+
+#: authentication/templates/authentication/bind_ukey.html:80
+#: authentication/templates/authentication/login_ukey.html:90
+msgid "No container found, error code: "
+msgstr "移除USB Key绑定"
+
+#: authentication/templates/authentication/bind_ukey.html:85
+msgid "Failed to export public key, error code: "
+msgstr "Ошибка экспорта публичного ключа, код ошибки:"
+
+#: authentication/templates/authentication/login_ukey.html:42
+msgid "Key PIN code"
+msgstr "USB‑ключи не найдены"
+
+#: authentication/templates/authentication/login_ukey.html:84
+msgid "Failed to verify user password, error code: "
+msgstr "Ошибка проверки пароля пользователя, код ошибки:"
+
+#: authentication/templates/authentication/login_ukey.html:98
+msgid "Signature failed, error code: "
+msgstr "无容器，错误码："
+
+#: authentication/templates/authentication/login_ukey.html:101
+msgid "Data digest failed, error code: "
+msgstr "Ошибка создания хеша данных, код ошибки:"
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "ID записи"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "Поля шифрования"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "Значение шифрования"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "Проверка HMAC"
+
+#: users/models/ukey.py:24
+msgid "User UKey"
+msgstr "USB Key 认证"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "Заявка уже закрыта"
 

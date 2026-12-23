@@ -1,6 +1,5 @@
 from django.utils.translation import gettext_lazy as _
 
-
 reason_password_failed = 'password_failed'
 reason_password_decrypt_failed = 'password_decrypt_failed'
 reason_mfa_failed = 'mfa_failed'
@@ -31,7 +30,7 @@ reason_choices = {
     reason_user_expired: _("This account is expired"),
     reason_backend_not_match: _("Auth backend not match"),
     reason_acl_not_allow: _("ACL is not allowed"),
-    only_local_users_are_allowed: _("Only local users are allowed")
+    only_local_users_are_allowed: _("Only local users are allowed"),
 }
 old_reason_choices = {
     '0': '-',

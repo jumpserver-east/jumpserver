@@ -14205,6 +14205,38 @@ msgstr "License imported successfully"
 msgid "Invalid license"
 msgstr "Invalid license"
 
+#: audits/models.py:351
+msgid "Operate log HMAC"
+msgstr "Operate log HMAC"
+
+#: audits/models.py:359
+msgid "User login log HMAC"
+msgstr "User login log HMAC"
+
+#: audits/models.py:367
+msgid "FTP log HMAC"
+msgstr "FTP log HMAC"
+
+#: audits/models.py:375
+msgid "Password change log HMAC"
+msgstr "Password change log HMAC"
+
+#: common/db/hmac.py:11
+msgid "Record ID"
+msgstr "Record ID"
+
+#: common/db/hmac.py:13
+msgid "Encrypt fields"
+msgstr "Encrypt fields"
+
+#: common/db/hmac.py:16 common/serializers/hmac.py:9
+msgid "Encrypt value"
+msgstr "Encrypt value"
+
+#: common/serializers/hmac.py:10
+msgid "HMAC verify"
+msgstr "HMAC verify"
+
 #~ msgid "Ticket already closed"
 #~ msgstr "Ticket has been closed"
 
