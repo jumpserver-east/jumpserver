@@ -159,6 +159,8 @@
                 success: function () {
                     setTimeout(function () {
                         toastr.success("{% trans "Delete success" %}");
+                        // The removed key id must not be reused by the next bind
+                        setTimeout(() => window.location.reload(), 1000)
                     })
                 },
                 error: onError

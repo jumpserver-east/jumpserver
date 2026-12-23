@@ -13908,3 +13908,39 @@ msgstr "请升级 JumpServer 客户端，以使用配置的登录安全策略。
 
 msgid "Connect options must be an object."
 msgstr "连接选项必须为对象。"
+
+msgid "Bind USBKey to enable"
+msgstr "绑定 USBKey 以启用"
+
+msgid "Bind success"
+msgstr "绑定成功"
+
+msgid "Failed to get challenge"
+msgstr "获取挑战码失败"
+
+msgid "MFA via USBKey"
+msgstr "USBKey 验证 MFA"
+
+msgid "USBKey"
+msgstr "USBKey"
+
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "USBKey 作为一种 MFA 认证方式，启用后未绑定的用户登录时需先绑定；需同时启用 MFA，登录时才会校验"
+
+msgid "USBKey challenge expired"
+msgstr "USBKey 挑战码已过期"
+
+msgid "USBKey signature generated"
+msgstr "USBKey 签名已生成"
+
+msgid "USBKey signature payload"
+msgstr "USBKey 签名数据"
+
+msgid "USBKey unset"
+msgstr "未绑定 USBKey"
+
+msgid "USBKey verification failed"
+msgstr "USBKey 验证失败"
+
+msgid "Unbind USBKey to disable"
+msgstr "解绑 USBKey 以禁用"

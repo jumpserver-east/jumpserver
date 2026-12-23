@@ -1,7 +1,9 @@
 import base64
 import secrets
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from rest_framework import exceptions, viewsets
 from rest_framework.decorators import action
@@ -16,7 +18,8 @@ from ..serializers import UKeySerializer
 
 class UserUKeyViewSet(AuthMixin, viewsets.ModelViewSet):
     """
-    Manage the USB keys of the current user only.
+    Manage the USB keys of the current user. Those allowed to change users can
+    also manage the keys of the users they administer.
 
     The bind page is also used while logging in, before the session is fully
     authenticated. Such a session may only enroll a first key: letting it
@@ -52,10 +55,36 @@ class UserUKeyViewSet(AuthMixin, viewsets.ModelViewSet):
         except SessionEmptyError:
             raise exceptions.NotAuthenticated()
 
+    def _get_managed_users(self):
+        """Users of the current org whose keys can be managed, besides the current user"""
+        user = self.ukey_user
+        if self.login_pending or not user.has_perm('users.change_user'):
+            return User.objects.none()
+        users = User.get_org_users()
+        if not user.is_superuser:
+            users = users.exclude(id__in=User.get_super_admins().values('id'))
+        return users
+
     def get_queryset(self):
         if not self.ukey_user:
             return UKey.objects.none()
-        return UKey.objects.filter(user=self.ukey_user)
+        own = Q(user=self.ukey_user)
+        # Without an explicit user only list the own keys, the bind page takes the first one
+        if self.action == 'list' and not self.request.query_params.get('user'):
+            return UKey.objects.filter(own)
+        return UKey.objects.filter(own | Q(user__in=self._get_managed_users().values('id')))
+
+    def _get_enroll_user(self):
+        user_id = self.request.data.get('user')
+        if self.login_pending or not user_id or str(user_id) == str(self.ukey_user.pk):
+            return self.ukey_user
+        try:
+            user = self._get_managed_users().filter(pk=user_id).first()
+        except ValidationError:
+            user = None
+        if not user:
+            raise exceptions.PermissionDenied()
+        return user
 
     def perform_create(self, serializer):
         with transaction.atomic():
@@ -64,10 +93,7 @@ class UserUKeyViewSet(AuthMixin, viewsets.ModelViewSet):
                 user = User.objects.select_for_update().get(pk=self.ukey_user.pk)
                 if user.user_usb_key.exists():
                     raise exceptions.PermissionDenied(_('USB Key is already bound'))
-            serializer.save(user=self.ukey_user)
-
-    def perform_update(self, serializer):
-        serializer.save(user=self.ukey_user)
+            serializer.save(user=self._get_enroll_user())
 
     @action(detail=False, methods=["get"], url_path="random")
     def get_ukey_random(self, *args, **kwargs):

@@ -2,6 +2,8 @@ import time
 
 from django.test import TestCase
 
+from orgs.models import Organization
+from rbac.builtin import BuiltinRole
 from users.models import UKey, User
 
 URL = '/api/v1/users/ukeys/'
@@ -85,3 +87,48 @@ class UserUKeyApiTest(TestCase):
         res = self.client.patch(f'{URL}{mine.id}/', {'u_key_serial': 'MINE2'}, content_type='application/json')
         self.assertEqual(res.status_code, 200)
         self.assertEqual(self.client.delete(f'{URL}{mine.id}/').status_code, 204)
+
+    def test_admin_manages_keys_of_others(self):
+        self.other.system_roles.add_role_system_admin()
+        Organization.default().add_member(self.victim)
+        self._login(self.other)
+        self.assertEqual(self._post(self.victim).status_code, 201)
+        key = self.victim.user_usb_key.get()
+        self.assertFalse(self.other.user_usb_key.exists())
+        self.assertEqual(self.client.get(URL).json(), [])
+        listed = self.client.get(URL, {'user': str(self.victim.id)}).json()
+        self.assertEqual([k['id'] for k in listed], [str(key.id)])
+        patch = {'u_key_serial': 'NEW2', 'user': str(self.other.id)}
+        res = self.client.patch(f'{URL}{key.id}/', patch, content_type='application/json')
+        self.assertEqual(res.status_code, 200)
+        key.refresh_from_db()
+        self.assertEqual((key.u_key_serial, key.user_id), ('NEW2', self.victim.id))
+        self.assertEqual(self.client.delete(f'{URL}{key.id}/').status_code, 204)
+
+    def test_admin_waiting_for_mfa_cannot_manage_others(self):
+        self.other.system_roles.add_role_system_admin()
+        key = self._key(self.victim)
+        self._login(self.other, mfa_required=1)
+        self._post(self.victim)
+        self._assert_key_untouched(key)
+        self.assertEqual(self.victim.user_usb_key.count(), 1)
+
+    def test_org_admin_cannot_touch_system_admin(self):
+        org = Organization.default()
+        third = self._user('third')
+        self.victim.system_roles.add_role_system_admin()
+        for user in (self.victim, third):
+            org.add_member(user)
+        org.add_member(self.other, BuiltinRole.org_admin.get_role())
+        key = self._key(self.victim)
+        self._login(self.other)
+        self.client.cookies['X-JMS-ORG'] = str(org.id)
+        self.assertEqual(self._post(third, 'THIRD').status_code, 201)
+        self.assertEqual(self._post(self.victim).status_code, 403)
+        self._assert_key_untouched(key)
+
+    def test_normal_user_cannot_bind_for_others(self):
+        self._login(self.other)
+        self.assertEqual(self._post(self.victim).status_code, 403)
+        self.assertEqual(self.client.get(URL, {'user': str(self.victim.id)}).json(), [])
+        self.assertFalse(self.victim.user_usb_key.exists())
