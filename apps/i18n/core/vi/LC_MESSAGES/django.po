@@ -14219,6 +14219,10 @@ msgstr "Nhật ký thay đổi mật khẩu HMAC"
 msgid "USB Key Bind"
 msgstr "USB Key ràng buộc"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "Quản lý USB Key"
+
 #: authentication/templates/authentication/bind_ukey.html:30
 #: users/models/ukey.py:18
 msgid "USB Key Serial"
@@ -14326,3 +14330,79 @@ msgstr "Vui lòng nâng cấp ứng dụng khách JumpServer để sử dụng c
 
 msgid "Connect options must be an object."
 msgstr "Các tùy chọn kết nối phải là một đối tượng."
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Bind success"
+msgstr "Liên kết thành công"
+
+#: templates/_mfa_login_field.html
+msgid "Bind USBKey to enable"
+msgstr "Liên kết USB Key để bật"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "Xác minh PIN thất bại, mã lỗi: "
+
+#: templates/_mfa_login_field.html
+msgid "Failed to get challenge"
+msgstr "Lấy thử thách thất bại"
+
+#: templates/_mfa_login_field.html
+msgid "USBKey signature generated"
+msgstr "Đã tạo chữ ký USB Key"
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "Tắt USB Key"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "Tắt USB Key thành công"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "Tắt USB Key thành công, quay lại trang đăng nhập"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey verification failed"
+msgstr "Xác minh USB Key thất bại"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey challenge expired"
+msgstr "Thử thách USB Key đã hết hạn"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "USB Key không được liên kết với tài khoản hiện tại"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey signature payload"
+msgstr "Dữ liệu chữ ký USB Key"
+
+#: authentication/mfa/usbkey.py
+msgid "Unbind USBKey to disable"
+msgstr "Hủy liên kết USB Key để tắt"
+
+#: settings/serializers/security.py
+msgid "MFA via USBKey"
+msgstr "MFA qua USB Key"
+
+#: settings/serializers/security.py
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "USB Key là phương thức xác thực đa yếu tố"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "Không có dữ liệu"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "Tải dữ liệu thất bại"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "Bạn có chắc muốn xóa liên kết USB Key này không?"
+
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "USB Key đã được liên kết"

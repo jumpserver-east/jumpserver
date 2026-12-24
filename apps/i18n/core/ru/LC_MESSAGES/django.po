@@ -14416,6 +14416,10 @@ msgstr "Журнал изменения пароля HMAC"
 msgid "USB Key Bind"
 msgstr "Привязка USB Key"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "Управление USB-ключами"
+
 #: authentication/templates/authentication/bind_ukey.html:30
 #: users/models/ukey.py:18
 msgid "USB Key Serial"
@@ -14520,3 +14524,79 @@ msgstr "Обновите клиент JumpServer, чтобы использов�
 
 msgid "Connect options must be an object."
 msgstr "Параметры подключения должны быть объектом."
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Bind success"
+msgstr "Привязка выполнена"
+
+#: templates/_mfa_login_field.html
+msgid "Bind USBKey to enable"
+msgstr "Привяжите USB-ключ для включения"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "Ошибка проверки PIN-кода, код ошибки: "
+
+#: templates/_mfa_login_field.html
+msgid "Failed to get challenge"
+msgstr "Не удалось получить запрос"
+
+#: templates/_mfa_login_field.html
+msgid "USBKey signature generated"
+msgstr "Подпись USB-ключа создана"
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "Отключить USB-ключ"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "USB-ключ успешно отключен"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "USB-ключ успешно отключен, возврат на страницу входа"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey verification failed"
+msgstr "Проверка USB-ключа не пройдена"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey challenge expired"
+msgstr "Запрос USB-ключа истек"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "USB-ключ не привязан к текущей учётной записи"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey signature payload"
+msgstr "Данные подписи USB-ключа"
+
+#: authentication/mfa/usbkey.py
+msgid "Unbind USBKey to disable"
+msgstr "Отвяжите USB-ключ для отключения"
+
+#: settings/serializers/security.py
+msgid "MFA via USBKey"
+msgstr "MFA через USB-ключ"
+
+#: settings/serializers/security.py
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "USB-ключ как метод многофакторной аутентификации"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "Нет данных"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "Не удалось загрузить данные"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "Удалить привязку этого USB-ключа?"
+
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "USB-ключ уже привязан"

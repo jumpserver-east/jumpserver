@@ -8,7 +8,8 @@
     {% for backend in mfa_backends %}
     <option value="{{ backend.name }}"
             data-needs-bind="{% if backend.name == 'otp' and not backend.is_active %}true{% else %}false{% endif %}"
-            {% if not backend.is_active and backend.name != 'otp' %} disabled {% endif %}
+            {% if not backend.is_active and backend.name == 'usbkey' %} data-enable-url="{{ backend.get_enable_url }}"
+            {% elif not backend.is_active and backend.name != 'otp' %} disabled {% endif %}
     >
         {{ backend.display_name }}
     </option>
@@ -20,7 +21,9 @@
             {% if backend.challenge_required %}challenge-required{% endif %}"
          style="display: none"
     >
-        {% if backend.name == 'usbkey' %}
+        {% if backend.name == 'usbkey' and not backend.is_active %}
+        <small class="text-muted">{% trans 'Bind USBKey to enable' %}</small>
+        {% elif backend.name == 'usbkey' %}
         <input type="password" id="usbkey-pin" class="form-control input-style usbkey-pin"
                placeholder="{% trans 'Key PIN code' %}">
         <input type="hidden" id="usbkey-code" class="input-style usbkey-code">
@@ -86,7 +89,7 @@
     }
 
     function optionNeedsBind(optionRef) {
-        return optionRef && optionRef.dataset.needsBind === 'true'
+        return optionRef && (optionRef.dataset.needsBind === 'true' || !!optionRef.dataset.enableUrl)
     }
 
     function getFirstReadyMFAOption(selectRef) {
@@ -127,6 +130,16 @@
     function selectChange(name, onLoad) {
         $('.mfa-field').hide()
         $('#mfa-' + name).show()
+
+        // 未绑定的 USBKey 无法验证，用户选中后直接跳转到绑定页面
+        const enableUrl = getMFAOption('#mfa-select', name)?.dataset.enableUrl
+        if (enableUrl) {
+            if (!onLoad) {
+                window.location.href = enableUrl
+            }
+            return
+        }
+
         if (!onLoad) {
             localStorage.setItem(preferMFAKey, name)
         }
@@ -191,7 +204,7 @@
         const pin = $('#usbkey-pin').val()
         let ret = usbkeyToken.SOF_Login(pin)
         if (ret !== 0) {
-            toastr.error("{% trans 'Failed to verify user password, error code: ' %}" + usbkeyToken.SOF_GetLastError())
+            toastr.error("{% trans 'PIN verification failed, error code: ' %}" + usbkeyToken.SOF_GetLastError())
             return
         }
 

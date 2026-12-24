@@ -14423,6 +14423,10 @@ msgstr "Registro de cambio de contraseña HMAC"
 msgid "USB Key Bind"
 msgstr "Vincular USB Key"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "Gestión de USB Key"
+
 #: authentication/templates/authentication/bind_ukey.html:30
 #: users/models/ukey.py:18
 msgid "USB Key Serial"
@@ -14531,3 +14535,79 @@ msgstr "Actualice el cliente de JumpServer para utilizar la política de inicio 
 
 msgid "Connect options must be an object."
 msgstr "Las opciones de conexión deben ser un objeto."
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Bind success"
+msgstr "Vinculación correcta"
+
+#: templates/_mfa_login_field.html
+msgid "Bind USBKey to enable"
+msgstr "Vincule USB Key para habilitar"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "Error al verificar el PIN, código de error: "
+
+#: templates/_mfa_login_field.html
+msgid "Failed to get challenge"
+msgstr "Error al obtener el desafío"
+
+#: templates/_mfa_login_field.html
+msgid "USBKey signature generated"
+msgstr "Firma de USB Key generada"
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "Deshabilitar USB Key"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "USB Key deshabilitada correctamente"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "USB Key deshabilitada correctamente, volver a la página de inicio de sesión"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey verification failed"
+msgstr "Falló la verificación de USB Key"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey challenge expired"
+msgstr "El desafío de USB Key expiró"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "La USB Key no está vinculada a la cuenta actual"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey signature payload"
+msgstr "Carga de firma de USB Key"
+
+#: authentication/mfa/usbkey.py
+msgid "Unbind USBKey to disable"
+msgstr "Desvincule USB Key para deshabilitar"
+
+#: settings/serializers/security.py
+msgid "MFA via USBKey"
+msgstr "MFA mediante USB Key"
+
+#: settings/serializers/security.py
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "USB Key como método de autenticación multifactor"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "Sin datos"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "Error al cargar los datos"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "¿Está seguro de que desea eliminar esta vinculación de USB Key?"
+
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "La USB Key ya está vinculada"

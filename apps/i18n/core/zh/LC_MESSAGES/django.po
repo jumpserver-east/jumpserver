@@ -13925,7 +13925,7 @@ msgid "USBKey"
 msgstr "USBKey"
 
 msgid "USBKey as a method for multi-factor authentication"
-msgstr "USBKey 作为一种 MFA 认证方式，启用后未绑定的用户登录时需先绑定；需同时启用 MFA，登录时才会校验"
+msgstr "使用 USBKey 作为 MFA 认证方式。已启用 MFA 但没有任何可用认证方式的用户，登录时需先绑定 USBKey；未启用 MFA 的用户不受影响"
 
 msgid "USBKey challenge expired"
 msgstr "USBKey 挑战码已过期"
@@ -13939,8 +13939,44 @@ msgstr "USBKey 签名数据"
 msgid "USBKey unset"
 msgstr "未绑定 USBKey"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "USBKey 管理"
+
 msgid "USBKey verification failed"
 msgstr "USBKey 验证失败"
 
 msgid "Unbind USBKey to disable"
 msgstr "解绑 USBKey 以禁用"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "加载数据失败"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "确定要删除该 USBKey 绑定吗？"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "PIN 认证失败，错误码："
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "禁用 USBKey"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "USBKey 禁用成功"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "USBKey 禁用成功，返回登录页面"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "此 USBKey 未绑定到当前账号"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "暂无数据"

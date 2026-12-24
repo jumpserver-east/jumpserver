@@ -14085,6 +14085,10 @@ msgstr "비밀번호 변경 로그 HMAC"
 msgid "USB Key Bind"
 msgstr "USB 키 바인딩"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "USB 키 관리"
+
 #: authentication/templates/authentication/bind_ukey.html:30
 #: users/models/ukey.py:18
 msgid "USB Key Serial"
@@ -14188,3 +14192,79 @@ msgstr "설정된 로그인 정책을 사용하려면 JumpServer 클라이언트
 
 msgid "Connect options must be an object."
 msgstr "연결 옵션은 객체여야 합니다."
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Bind success"
+msgstr "바인딩 성공"
+
+#: templates/_mfa_login_field.html
+msgid "Bind USBKey to enable"
+msgstr "USB 키를 바인딩하여 활성화"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "PIN 인증 실패, 오류 코드: "
+
+#: templates/_mfa_login_field.html
+msgid "Failed to get challenge"
+msgstr "챌린지 가져오기 실패"
+
+#: templates/_mfa_login_field.html
+msgid "USBKey signature generated"
+msgstr "USB 키 서명이 생성되었습니다"
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "USB 키 비활성화"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "USB 키 비활성화 성공"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "USB 키 비활성화 성공, 로그인 페이지로 돌아갑니다"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey verification failed"
+msgstr "USB 키 검증에 실패했습니다"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey challenge expired"
+msgstr "USB 키 챌린지가 만료되었습니다"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "이 USB 키는 현재 계정에 바인딩되어 있지 않습니다"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey signature payload"
+msgstr "USB 키 서명 페이로드"
+
+#: authentication/mfa/usbkey.py
+msgid "Unbind USBKey to disable"
+msgstr "USB 키 바인딩을 해제하여 비활성화"
+
+#: settings/serializers/security.py
+msgid "MFA via USBKey"
+msgstr "USB 키를 통한 MFA"
+
+#: settings/serializers/security.py
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "USB 키를 다중 인증 방식으로 사용"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "데이터 없음"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "데이터를 불러오지 못했습니다"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "이 USB 키 바인딩을 삭제하시겠습니까?"
+
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "USB 키가 이미 바인딩되어 있습니다"

@@ -14150,6 +14150,10 @@ msgstr "パスワード変更ログ HMAC"
 msgid "USB Key Bind"
 msgstr "USBキー バインド"
 
+#: authentication/views/ukey.py
+msgid "USBKey management"
+msgstr "USBキー管理"
+
 #: authentication/templates/authentication/bind_ukey.html:30
 #: users/models/ukey.py:18
 msgid "USB Key Serial"
@@ -14253,3 +14257,79 @@ msgstr "設定されたログインポリシーを使用するには、JumpServe
 
 msgid "Connect options must be an object."
 msgstr "接続オプションはオブジェクトである必要があります。"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Bind success"
+msgstr "バインドに成功しました"
+
+#: templates/_mfa_login_field.html
+msgid "Bind USBKey to enable"
+msgstr "USBキーをバインドして有効化"
+
+#: templates/_mfa_login_field.html
+msgid "PIN verification failed, error code: "
+msgstr "PIN 認証に失敗しました。エラーコード："
+
+#: templates/_mfa_login_field.html
+msgid "Failed to get challenge"
+msgstr "チャレンジの取得に失敗しました"
+
+#: templates/_mfa_login_field.html
+msgid "USBKey signature generated"
+msgstr "USBキー署名を生成しました"
+
+#: authentication/views/ukey.py
+msgid "Disable USBKey"
+msgstr "USBキーを無効化"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success"
+msgstr "USBキーの無効化に成功しました"
+
+#: authentication/views/ukey.py
+msgid "USBKey disable success, return login page"
+msgstr "USBキーの無効化に成功しました。ログインページに戻ります"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey verification failed"
+msgstr "USBキーの検証に失敗しました"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey challenge expired"
+msgstr "USBキーのチャレンジの有効期限が切れました"
+
+#: authentication/mfa/usbkey.py
+msgid "The USBKey is not bound to the current account"
+msgstr "このUSBキーは現在のアカウントにバインドされていません"
+
+#: authentication/mfa/usbkey.py
+msgid "USBKey signature payload"
+msgstr "USBキー署名ペイロード"
+
+#: authentication/mfa/usbkey.py
+msgid "Unbind USBKey to disable"
+msgstr "USBキーのバインドを解除して無効化"
+
+#: settings/serializers/security.py
+msgid "MFA via USBKey"
+msgstr "USBキーによるMFA"
+
+#: settings/serializers/security.py
+msgid "USBKey as a method for multi-factor authentication"
+msgstr "多要素認証方式としてUSBキーを使用します"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "No data"
+msgstr "データがありません"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Failed to load data"
+msgstr "データの読み込みに失敗しました"
+
+#: authentication/templates/authentication/personal_ukey_manage.html
+msgid "Are you sure you want to delete this USBKey binding?"
+msgstr "このUSBキーのバインドを削除してもよろしいですか？"
+
+#: users/api/ukey.py
+msgid "USB Key is already bound"
+msgstr "USBキーは既にバインドされています"

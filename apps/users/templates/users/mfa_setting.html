@@ -114,6 +114,12 @@
     <div class="container">
         <div class="header">
             <h2>MFA</h2>
+            {% if user.is_superuser %}
+                <button class="btn btn-primary btn-sm"
+                        onclick="goTo('{% url 'authentication:ukey-manage' %}')">
+                    {% trans 'USBKey management' %}
+                </button>
+            {% endif %}
         </div>
         <hr>
         <div class="row" style="padding-top: 10px">
@@ -164,6 +170,14 @@
                     <div class="action-buttons">
                         <span class="divider">|</span>
                         {% if b.is_active %}
+                            {% if b.name == 'usbkey' %}
+                                <button class="btn btn-primary btn-xs"
+                                        onclick="goTo('{% url 'authentication:user-ukey-manage' %}')"
+                                >
+                                    {% trans 'Enable' %}
+                                </button>
+                                <span class="divider">|</span>
+                            {% endif %}
                             <button class="btn btn-warning btn-xs"
                                     {% if not b.can_disable %} disabled {% endif %}
                                     onclick="goTo('{{ b.get_disable_url }}')"
